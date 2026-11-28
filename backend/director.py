@@ -582,6 +582,178 @@ def _parse_fades(text):
     return out or None
 
 
+# ---------------- 画面动画 ----------------
+
+# 动作词 → backend.motion 的类型键。匹配时长词优先，「拉远」不会被「拉近」抢。
+MOTION_WORDS = {
+    "zoom_out": ("拉远", "推远", "后拉", "退远", "拉出去", "越来越远", "zoom out"),
+    "zoom_in": ("推近", "推镜", "推进", "拉近", "推上去", "越来越近", "zoom in"),
+    "punch": ("冲击", "弹一下", "猛推", "顿一下", "震一下", "punch"),
+    "shake": ("抖动", "抖一下", "晃动", "晃一下", "手持感", "手持",
+              "shake", "handheld"),
+    "swing": ("摆动", "轻摆", "摇摆", "摇一下", "swing"),
+    "drift": ("平移", "横移", "移镜", "drift"),
+}
+
+# 单字兜底：「抖一下」「晃起来」这种口语，长词表盖不住
+_MOTION_CHAR_RE = re.compile(r"(抖|晃|摇|震)(?:一下|一抖|动|起来|一点|个不停|两下|几下)")
+
+_MOTION_HEAD = ("开头", "片头", "一开始", "最前面", "片首", "前几秒")
+_MOTION_TAIL = ("结尾", "片尾", "最后", "末尾", "收尾", "片子的尾巴")
+_MOTION_MID = ("中间", "中部", "中段", "片子中间", "一半的地方")
+
+_MOTION_NEG = ("不要", "别", "不用", "去掉", "取消", "免了", "不想要")
+
+_MOTION_DUR_DEFAULT = 2.5   # 只给了一个时间点时，动画默认持续多久
+
+_MOTION_NUM = r"[0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十]{1,3}"
+# 「3 到 8 秒」只有后一个数字带单位，_find_durations 抓不全，得单独认
+_MOTION_RANGE_RE = re.compile(
+    rf"(?:第|从)?\s*({_MOTION_NUM})\s*(?:秒钟|秒|s)?\s*"
+    rf"(?:到|至|-|~|—|–)\s*(?:第)?\s*"
+    rf"({_MOTION_NUM})\s*(?:秒钟|秒|s)",
+    re.IGNORECASE,
+)
+_MOTION_HEAD_SEC = re.compile(r"(?:前|头)\s*(\d+(?:\.\d+)?)\s*(?:秒钟|秒)")
+_MOTION_TAIL_SEC = re.compile(r"(?:最后|片尾|结尾|末尾)\s*(\d+(?:\.\d+)?)\s*(?:秒钟|秒)")
+
+
+def _motion_marks(text):
+    """找出文本里的时间点/区间，返回 [{pos,pos2,start,end}]
+
+    区间（3 到 8 秒）优先成对吃掉，剩下的当单点。end=None 表示
+    「从 start 起一小段」，具体多长等动作词来配。
+    """
+    marks, used = [], []
+
+    for m in _MOTION_RANGE_RE.finditer(text):
+        a, b = _cn2num(m.group(1)), _cn2num(m.group(2))
+        if b <= a:
+            continue
+        marks.append({"pos": m.start(1), "pos2": m.end(), "start": a, "end": b})
+        used.append((m.start(), m.end()))
+
+    for d in _find_durations(text):
+        if any(s <= d["start"] < e for s, e in used):
+            continue
+        marks.append({"pos": d["start"], "pos2": d["end"], "start": d["sec"], "end": None})
+
+    marks.sort(key=lambda x: x["pos"])
+    return marks
+
+
+def _nearest_mark(text, marks, pos, limit=10):
+    """离动作词最近的那个时间提法
+
+    中间隔着逗号、句号就不算——「卡点混剪 45 秒，接缝处抖一下」里的
+    45 秒是目标时长，跟抖动没关系。
+    """
+    best, best_d = None, limit + 1
+    for m in marks:
+        lo, hi = (m["pos2"], pos) if m["pos2"] <= pos else (pos, m["pos2"])
+        if re.search(r"[，。；,;！!？?\n]", text[lo:hi]):
+            continue
+        d = abs(m["pos"] - pos)
+        if d < best_d:
+            best, best_d = m, d
+    return best
+
+
+def _motion_strength(around):
+    if _has(("很轻", "轻微", "淡淡", "轻一点", "稍微", "一点点", "别太明显", "轻轻"), around):
+        return 0.32
+    if _has(("猛", "剧烈", "强烈", "强烈点", "明显", "重一点", "夸张", "使劲", "大幅"), around):
+        return 0.82
+    return 0.5
+
+
+def _parse_motion(text):
+    """画面动画：抖动 / 推近 / 拉远 / 摆动 / 平移 / 冲击
+
+    返回 (motions, spans)：
+      motions: [{"start","end","kind","strength"}]，start/end 是成片时间，
+               end=None 表示到片尾、start=None 表示从片头（片长此时还不知道，
+               交给 _apply_effects 换算）
+      spans:   被 motion 消费掉的时间提法，调用方要从时长解析里抹掉，
+               否则「3 到 8 秒抖一下」会被当成「只保留 3–8 秒」，整片就废了
+    """
+    t = text or ""
+    if not t:
+        return [], []
+
+    marks = _motion_marks(t)
+    low = t.lower()
+
+    # 长词先占位，避免「拉远」被「拉」这类短词切碎
+    pairs = sorted(((w.lower(), k) for k, ws in MOTION_WORDS.items() for w in ws),
+                   key=lambda kv: -len(kv[0]))
+    taken, hits = [], []
+    for w, k in pairs:
+        for m in re.finditer(re.escape(w), low):
+            if any(s <= m.start() < e for s, e in taken):
+                continue
+            taken.append((m.start(), m.end()))
+            hits.append((m.start(), m.end(), k))
+    for m in _MOTION_CHAR_RE.finditer(t):
+        if any(s <= m.start() < e for s, e in taken):
+            continue
+        ch = m.group(1)
+        kind = {"抖": "shake", "晃": "shake", "震": "punch", "摇": "swing"}[ch]
+        taken.append((m.start(), m.end()))
+        hits.append((m.start(), m.end(), kind))
+
+    hits.sort()
+    out, spans = [], []
+    for s, e, kind in hits:
+        before = t[max(0, s - 8):s]
+        after = t[e:e + 4]
+        # 「不要抖动」和「抖动去掉」两种语序都要认
+        if _has(_MOTION_NEG, before) or _has(_MOTION_NEG, after):
+            continue
+        # 只看当前这一小句，别把上一句的「中间」带到「结尾」头上
+        clause = re.split(r"[，。；,;！!？?\n]", before)[-1]
+
+        mh = _MOTION_HEAD_SEC.search(clause)
+        mt = _MOTION_TAIL_SEC.search(clause)
+        mark = None
+        mid = False
+        if mh:
+            start, end = 0.0, float(mh.group(1))        # 「前 5 秒」= 片头 0–5s
+        elif mt:
+            start, end = -float(mt.group(1)), None      # 「最后 3 秒」
+        else:
+            mark = _nearest_mark(t, marks, s)
+            if mark:
+                start, end = mark["start"], mark["end"]
+                spans.append((mark["pos"], mark["pos2"]))
+            elif _has(_MOTION_MID, clause):
+                start, end = None, None                  # 中部，片长知道后再定
+                mid = True
+            elif _has(_MOTION_HEAD, clause):
+                start, end = 0.0, _MOTION_DUR_DEFAULT
+            elif _has(_MOTION_TAIL, clause):
+                start, end = -_MOTION_DUR_DEFAULT, None  # 负数 = 从片尾往倒数
+            else:
+                start, end = 0.0, None                   # 什么都没说 → 全片
+
+        if end is not None and end - float(start or 0) < 0.3:
+            end = float(start or 0) + _MOTION_DUR_DEFAULT
+
+        item = {"start": None if start is None else round(float(start), 3),
+                "end": None if end is None else round(float(end), 3),
+                "kind": kind,
+                "strength": _motion_strength(t[max(0, s - 10):e + 10])}
+        if mid:
+            item["anchor"] = "mid"
+        # 同一个动作被长短词各命中一次时只留一条
+        if any(o["kind"] == item["kind"] and o["start"] == item["start"]
+               and o["end"] == item["end"] for o in out):
+            continue
+        out.append(item)
+
+    return out, spans
+
+
 def _parse_speech(text):
     """语音级剪辑：口头禅 / 重说
 
@@ -639,6 +811,15 @@ def parse_demand_rules(text, duration=0.0):
     dur = float(duration or 0.0)
     # 淡入/淡出的秒数先让开，别被当成目标时长或要剪掉的区间
     time_text = _mask_words(text, ("淡入", "淡出"))
+    # 「3 到 8 秒抖一下」里的 3/8 秒是动画时间，不是保留区间，不抹会整片只剩 5 秒
+    motions, motion_spans = _parse_motion(text)
+    if motion_spans:
+        chars = list(time_text)
+        for s, e in motion_spans:
+            for k in range(s, min(e, len(chars))):
+                chars[k] = " "
+        time_text = "".join(chars)
+
     target, cuts, keeps = _classify_times(time_text, dur if dur > 0 else 10 ** 6)
     allow, touched = _parse_types(text)
     beats, shot_len = _parse_beat(text)
@@ -661,6 +842,7 @@ def parse_demand_rules(text, duration=0.0):
         "speed_zones": speed_zones,
         "transition": _parse_transition(text),
         "fades": _parse_fades(text),
+        "motion": motions,
         "speech": _parse_speech(text),
         "notes": _parse_notes(text),
         "raw": text,
@@ -1538,6 +1720,47 @@ def _apply_effects(plan, intent, dur):
     plan["subtitle"] = intent.get("subtitle")
     plan["bgm"] = intent.get("bgm")
     plan["transition"] = trans if need_trans else None
+
+    # 画面动画：把「从片头」「到片尾」换成成片里的真实秒数。
+    # 成片多长这时候才定下来（剪过、变过速），换算必须放在这之后。
+    mot = intent.get("motion")
+    if mot:
+        total = float(plan.get("after") or dur or 0)
+        fixed = []
+        for m in mot:
+            s, e = m.get("start"), m.get("end")
+            if m.get("anchor") == "mid":
+                hold = (max(1.0, min(_MOTION_DUR_DEFAULT, total * 0.25))
+                        if total > 0 else _MOTION_DUR_DEFAULT)
+                s = max(0.0, total / 2 - hold / 2) if total > 0 else 0.0
+                e = s + hold
+                s, e = float(s), float(e)
+                fixed.append({"start": round(s, 3), "end": round(e, 3),
+                              "kind": m.get("kind"),
+                              "strength": round(float(m.get("strength") or 0.5), 3)})
+                continue
+            s = 0.0 if s is None else float(s)
+            if s < 0:                       # 负数锚点 = 从片尾倒数
+                s = max(0.0, total + s) if total > 0 else 0.0
+            if e is None:
+                e = total if total > 0 else s + _MOTION_DUR_DEFAULT
+            else:
+                e = float(e)
+                if e < 0:
+                    e = max(0.0, total + e) if total > 0 else 0.0
+            if total > 0:
+                s, e = min(s, total), min(e, total)
+            if e - s < 0.3:
+                continue
+            fixed.append({"start": round(s, 3), "end": round(e, 3),
+                          "kind": m.get("kind"),
+                          "strength": round(float(m.get("strength") or 0.5), 3)})
+        plan["motion"] = fixed
+        if not fixed:
+            gripes.append("画面动画的时段没落在保留的片段里，这次没加")
+    else:
+        plan["motion"] = []
+
     if gripes:
         plan["warning"] = "；".join([x for x in [plan.get("warning")] + gripes if x])
     return plan
@@ -1774,6 +1997,27 @@ def describe(intent, plan=None):
     if "fade_out" in fades:
         bits.append("片尾不淡出" if fades["fade_out"] <= 0
                     else f"片尾淡出 {fades['fade_out']:g}s")
+
+    mot = (plan.get("motion") if isinstance(plan, dict) and "motion" in plan
+           else intent.get("motion")) or []
+    if mot:
+        from backend.motion import MOTION_LABEL
+        seg = []
+        for m in mot[:3]:
+            nm = MOTION_LABEL.get(m.get("kind") or "", "画面动画")
+            s, e = m.get("start"), m.get("end")
+            if s is None and e is None:
+                seg.append(f"片中{nm}" if m.get("anchor") == "mid" else f"全片{nm}")
+            elif s is not None and float(s) < 0:
+                seg.append(f"片尾最后 {abs(float(s)):g}s {nm}")
+            elif s is None:
+                seg.append(f"开头 {float(e):g}s {nm}")
+            elif e is None:
+                seg.append(f"{float(s):g}s 到片尾{nm}")
+            else:
+                seg.append(f"{float(s):g}–{float(e):g}s {nm}")
+        more = f" 等 {len(mot)} 段" if len(mot) > 3 else ""
+        bits.append("画面动画：" + "、".join(seg) + more)
 
     spc = intent.get("speech") or {}
     if spc.get("on") and spc.get("kinds"):

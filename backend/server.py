@@ -963,6 +963,16 @@ def _merge_effects(intent, effects):
     if not intent.get("speed_zones") and isinstance(effects.get("speed_zones"), list):
         intent["speed_zones"] = effects["speed_zones"]
 
+    # 画面动画：话里说了就用话里的，没提才用面板上配的那几条
+    if not intent.get("motion"):
+        mraw = effects.get("motion")
+        if isinstance(mraw, dict) and "items" in mraw:
+            mraw = [] if mraw.get("on") is False else (mraw.get("items") or [])
+        if isinstance(mraw, list):
+            picked = [dict(x) for x in mraw if isinstance(x, dict)]
+            if picked:
+                intent["motion"] = picked
+
     # 面板上明确关掉的，别被文字里的默认值带回来
     tr = intent.get("transition")
     if isinstance(tr, dict) and tr.get("on") is False:
@@ -1187,8 +1197,9 @@ def api_direct():
             speed = float(plan.get("speed") or 1.0)
             dir_frame = _frame_cfg(effects.get("frame"))
             dir_denoise = bool(effects.get("denoise"))
+            dir_motion = _motion_cfg(plan.get("motion"))
             has_fx = bool(cues) or bool(bgm_path) or bool(plan.get("transition")) \
-                or bool(dir_frame) or dir_denoise \
+                or bool(dir_frame) or dir_denoise or bool(dir_motion) \
                 or abs(speed - 1.0) > 1e-6
 
             if not plan.get("cut_ranges") and not has_fx:
@@ -1211,6 +1222,7 @@ def api_direct():
                               if cues else None),
                     frame=dir_frame,
                     denoise=dir_denoise,
+                    motions=dir_motion,
                     notes=dir_notes,
                 )
                 if dir_notes:

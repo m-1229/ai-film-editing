@@ -1661,6 +1661,20 @@ function fxFromPlan(plan) {
       fx.transition.fadeTouched = true;
     }
   }
+  // 对话里说的「抖一下」「推近」也落到面板上，之后想改想删都行
+  // 话里没提动画时别清空面板上手动加的那些
+  if (Array.isArray(plan.motion) && plan.motion.length) {
+    fx.motion = plan.motion
+      .filter((m) => m && m.kind)
+      .map((m) => ({
+        start: Number(m.start) || 0,
+        end: Number(m.end) || 0,
+        kind: m.kind,
+        strength: m.strength != null ? Number(m.strength) : 0.5,
+      }))
+      .filter((m) => m.end > m.start);
+    fxMotionSync();
+  }
   fxSync();
 }
 

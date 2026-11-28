@@ -303,6 +303,66 @@ def main():
     check("卡点风格不跑语音级剪辑",
           (plan.get("speech") or {}) == {}, plan.get("speech"))
 
+    print("\n== 17. 画面动画（对话里直接要）==")
+    it = parse_demand_rules("3到8秒抖一下")
+    mot = it["motion"]
+    check("识别区间 + 抖动",
+          len(mot) == 1 and mot[0]["kind"] == "shake"
+          and mot[0]["start"] == 3.0 and mot[0]["end"] == 8.0, mot)
+
+    # 这句最危险：不把它从时长解析里摘出来，整片会只剩 3–8 秒
+    check("动画的秒数不会被当成保留区间", not it["keep"] and it["target"] is None,
+          (it["keep"], it["target"]))
+    plan = build_plan(analysis(120.0), it)
+    check("成片长度不受影响", plan["after"] > 50, plan["after"])
+    check("动画落到方案上",
+          len(plan.get("motion") or []) == 1
+          and (plan["motion"][0]["start"], plan["motion"][0]["end"]) == (3.0, 8.0),
+          plan.get("motion"))
+
+    it = parse_demand_rules("开头抖一下")
+    check("「开头」= 片头 2.5s",
+          it["motion"][0]["start"] == 0.0 and it["motion"][0]["end"] == 2.5, it["motion"])
+
+    it = parse_demand_rules("最后3秒慢慢拉远")
+    check("「最后 3 秒」按片尾倒数",
+          it["motion"][0]["start"] == -3.0 and it["motion"][0]["end"] is None, it["motion"])
+    plan = build_plan(analysis(120.0), it)
+    check("倒数换算成成片尾部",
+          abs(plan["motion"][0]["end"] - plan["after"]) < 0.1
+          and abs(plan["motion"][0]["start"] - (plan["after"] - 3)) < 0.1, plan["motion"])
+
+    it = parse_demand_rules("中间抖一下")
+    plan = build_plan(analysis(120.0), it)
+    m = (plan.get("motion") or [{}])[0]
+    check("「中间」落在成片中段",
+          abs((m.get("start", 0) + m.get("end", 0)) / 2 - plan["after"] / 2) < 1.0, m)
+
+    it = parse_demand_rules("全片轻轻推近")
+    check("全片 + 轻微 → 力度 0.32",
+          it["motion"][0]["kind"] == "zoom_in" and it["motion"][0]["strength"] == 0.32,
+          it["motion"])
+
+    it = parse_demand_rules("2到4秒剧烈冲击")
+    check("「剧烈」→ 力度 0.82",
+          it["motion"][0]["kind"] == "punch" and it["motion"][0]["strength"] == 0.82,
+          it["motion"])
+
+    it = parse_demand_rules("不要抖动，剪成 30 秒")
+    plan = build_plan(analysis(120.0), it)
+    check("「不要抖动」= 不加动画", not it["motion"] and not plan.get("motion"),
+          (it["motion"], plan.get("motion")))
+
+    it = parse_demand_rules("卡点混剪 45 秒，接缝处稍微抖一下")
+    check("目标时长的秒数不会被动画抢走", it["target"] == 45.0, it["target"])
+
+    it = parse_demand_rules("开头推近，中间抖一下，结尾拉远")
+    check("一句话里三个动画都认",
+          [x["kind"] for x in it["motion"]] == ["zoom_in", "shake", "zoom_out"], it["motion"])
+
+    it = parse_demand_rules("3到8秒抖一下")
+    check("回话里说清动画时段", "画面动画" in describe(it), describe(it))
+
     print(f"\n通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     for f in FAIL:
         print("  ✗ " + f)
