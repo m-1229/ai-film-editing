@@ -1172,6 +1172,8 @@ async function sendChat() {
       path: state.path,
       text,
       render: $("#optRenderNow").checked,
+      // 混剪排镜方式：勾着=打乱重排，取消=按素材原顺序
+      shots_mode: ($("#optShuffle") && !$("#optShuffle").checked) ? "sequence" : "free",
       effects: fxPayload(),
       cues: (state.fx && state.fx.subtitle.on) ? state.fx.cues : [],
     }),

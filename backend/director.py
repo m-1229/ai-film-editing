@@ -1196,12 +1196,13 @@ def _apply_manual(dur, plan, intent):
 
 
 def _beat_plan(analysis, intent, video_path, dur, progress_cb=None):
-    """卡点混剪：按节拍等长排镜头"""
+    """卡点混剪：先试编排式混剪（打分 + 打乱 + 转场各异），排不出来退回顺序排镜"""
     from backend.beat import detect_beats
 
     if progress_cb:
         progress_cb(58, "听音乐找节拍…")
-    info = detect_beats(video_path, dur) if video_path else {"ok": False, "bpm": 0, "beats": []}
+    info = detect_beats(video_path, dur) if video_path else {
+        "ok": False, "bpm": 0, "beats": [], "detail": [], "reason": ""}
 
     bpm = float(info.get("bpm") or 0) or 120.0
     beat_int = 60.0 / bpm
@@ -1211,6 +1212,23 @@ def _beat_plan(analysis, intent, video_path, dur, progress_cb=None):
 
     target = float(intent.get("target") or 0) or min(dur, 60.0)
     target = max(1.0, min(target, dur))
+
+    # ---- 编排式混剪：镜头打分 → 强弱拍槽位 → 约束排镜 → 每处转场不同 ----
+    mode = str(intent.get("shots_mode") or "free")
+    arranged = None
+    if analysis.get("scenes"):
+        try:
+            from backend import montage
+
+            arranged = montage.build(analysis, intent, video_path, dur,
+                                     beats_info=info, mode=mode,
+                                     progress_cb=progress_cb)
+        except Exception:
+            arranged = None
+
+    if arranged and arranged.get("keep"):
+        return _beat_plan_arranged(analysis, intent, video_path, dur, info,
+                                   arranged, progress_cb)
 
     bounds = [0.0] + sorted(float(s["start"]) for s in (analysis.get("scenes") or [])) + [dur]
     shots = []
@@ -1295,6 +1313,59 @@ def _beat_plan(analysis, intent, video_path, dur, progress_cb=None):
     plan = _build(dur, cuts, decisions, "tight", STYLES["beat"]["label"], intent,
                   extra=extra, audio_mode="full")
     plan["keep_ranges"] = [[round(s, 2), round(e, 2)] for s, e in keep]
+    tips = [t for t in (plan.get("warning"), short) if t]
+    plan["warning"] = "；".join(dict.fromkeys(tips))
+    return plan
+
+
+def _beat_plan_arranged(analysis, intent, video_path, dur, info, arranged, progress_cb=None):
+    """把编排结果（镜头顺序 + 接缝方案）装成标准 plan"""
+    keep = [(float(a), float(b)) for a, b in arranged["keep"]]
+    seams = arranged.get("seams") or []
+    meta = arranged.get("meta") or {}
+
+    overlap = sum(float(s.get("duration") or 0) for s in seams)
+    total = max(0.0, round(sum(e - s for s, e in keep) - overlap, 2))
+
+    cuts = _complement(keep, dur, min_gap=0.15)
+    decisions = [{
+        "type": "beat",
+        "start": round(s, 2),
+        "end": round(e, 2),
+        "saved": round(e - s, 2),
+        "reason": ("按节拍跳过" if info.get("ok") else "按固定节奏跳过") + f" {e - s:.1f}s",
+    } for s, e in cuts]
+
+    kinds = meta.get("transition_kinds") or []
+    target = float(meta.get("target") or 0)
+    note = ""
+    if not info.get("ok"):
+        note = f"没听出稳定节拍（{info.get('reason') or '原因不明'}），改用固定节奏"
+    short = ""
+    if target > 0 and total < target * 0.9:
+        short = f"素材不够，只排出 {total:.0f}s（目标 {target:.0f}s）"
+
+    extra = {
+        "beat": {
+            "ok": bool(info.get("ok")),
+            "bpm": round(float(info.get("bpm") or 0) or 120.0, 1),
+            "shot_len": meta.get("avg_slot") or 0,
+            "shots_used": len(keep),
+            "mode": meta.get("mode") or "free",
+            "slots": meta.get("slots"),
+            "avg_score": meta.get("avg_score"),
+            "transitions": meta.get("transition_count"),
+            "transition_kinds": kinds,
+            "note": note or short,
+        },
+        "seams": seams,
+    }
+    plan = _build(dur, cuts, decisions, "tight", STYLES["beat"]["label"], intent,
+                  extra=extra, audio_mode="full")
+    # 播放顺序 ≠ 时间顺序：渲染器按这个顺序切片拼接，别排序
+    plan["keep_ranges"] = [[round(s, 2), round(e, 2)] for s, e in keep]
+    plan["after"] = total
+    plan["saved"] = round(max(0.0, dur - total), 2)
     tips = [t for t in (plan.get("warning"), short) if t]
     plan["warning"] = "；".join(dict.fromkeys(tips))
     return plan
@@ -1527,7 +1598,43 @@ def build_plan(analysis, intent, video_path=None, duration=None, progress_cb=Non
 
     plan = _plan_core(analysis, core_intent, video_path, duration, progress_cb)
     plan = _apply_effects(plan, intent, dur)
+    _attach_montage_seams(plan)
     return _retarget_notes(plan, intent)
+
+
+def _attach_montage_seams(plan):
+    """把编排好的逐接缝转场挂到 transition 上
+
+    用户明确点名了某种转场（或关掉）就不动；其余情况按编排走。
+    卡点混剪如果不挂这里，渲染器拿不到接缝方案，会退回「全硬切」。
+    """
+    seams = plan.get("seams")
+    if not seams or plan.get("style") != "beat":
+        return plan
+
+    tr = plan.get("transition")
+    if tr is None:
+        plan["transition"] = {"on": True, "type": "auto", "duration": 0.0,
+                              "seams": seams}
+    elif isinstance(tr, dict):
+        kind = str(tr.get("type") or "auto")
+        if tr.get("on") and kind in ("", "auto"):
+            merged = dict(tr)
+            merged["seams"] = seams
+            plan["transition"] = merged
+
+    # _apply_effects 只按「有没有转场」算时长，不知道每处叠了多少，这里重算
+    total = 0.0
+    for r in plan.get("keep_ranges") or []:
+        if isinstance(r, dict):
+            total += ((float(r["end"]) - float(r["start"]))
+                      / max(0.1, float(r.get("speed") or 1.0)))
+        else:
+            total += float(r[1]) - float(r[0])
+    total -= sum(float(s.get("duration") or 0) for s in seams)
+    plan["after"] = round(max(0.0, total), 2)
+    plan["saved"] = round(max(0.0, float(plan.get("before") or 0) - plan["after"]), 2)
+    return plan
 
 
 def _retarget_notes(plan, intent):

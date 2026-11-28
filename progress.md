@@ -715,3 +715,48 @@ P0-0 的三步（接成一条线 / 剪点更准 / 专属打磨）**已全部打�
 | `web/index.html` `web/app.js` `web/style.css` | 建议页两个开关（默认不勾）、`TYPE_TEXT`/`TYPE_CLASS`/`TAG_CLASS` 加 filler/retake、时间轴两种色带与标签、图例加两项并允许换行、勾上时提示「会先听写」 |
 
 **当前测试基线**：`test_all.py` 通过 / `test_director.py` 90 / `test_subtitle.py` 36 / `test_music.py` 39 / `test_pacing.py` 58 / `test_transitions_e2e.py` 12 / `test_speech.py` 37 / `test_speech_e2e.py` 18。
+
+---
+
+## 八、2026-11-28 混剪编排改造
+
+**动机**：卡点混剪「只会按顺序挑镜头、每处转场都一样」。
+
+### 根因（改之前）
+- `director._beat_plan()` 用 `for a, b in shots` 按场景时间顺序遍历，外层 6 个 `ratio` 只换入点，
+  最后 `picked.sort()` 又排回原序 → 实质是「原顺序 + 每镜取头部 N 秒」
+- `shot_len` 全局一个值 + `beat.py` 不区分强弱拍 → 节奏必然平
+- `pacing.decide_seam()` 第一条闸门 `min(prev,next) < 1.5 → hard`，卡点镜头 0.5–2s 几乎全命中；
+  漏网的再被 `BEAT_CAP=0.20` 和 `MIN_BLACK=0.32` 收窄 → 只剩叠化
+- 更关键：`_beat_plan` 从未给 `plan["transition"]` 赋值，`/api/direct` 传给渲染器的是 `None`，
+  渲染器 `if not t: 全部硬切` → 12 个接缝 12 个硬切
+
+### 改动
+| 文件 | 内容 |
+| --- | --- |
+| `backend/beat.py`（改） | 新增 `_beat_levels()`：按分位数（q30/q70）给每个拍点分强/中/弱，按 4 拍标小节首拍；`detect_beats` 返回 `detail[]` |
+| `backend/montage.py`（新） | 镜头池打分（清晰度/运动/亮度/饱和度/人脸，320px 缩图）、强弱拍槽位（1/2/4 拍）、约束排镜（相邻不同源、同源冷却、动静态交替、入点去重）、逐接缝转场（语义选型 + 同类冷却 2 处）、转场时长补偿 |
+| `backend/director.py`（改） | `_beat_plan` 先走 `montage.build`，失败再退回原顺序逻辑；新增 `_beat_plan_arranged()`（keep 用**播放顺序**，不排序）与 `_attach_montage_seams()`（把 `seams` 挂到 `transition`，用户点名类型时不覆盖） |
+| `backend/renderer.py`（改） | `TRANSITIONS` 扩到 14 种（radial/circleclose/smoothup/hblur/diagtl 等）；`transition.seams` 存在时直接按编排拼接，不再走 `plan_seams` |
+| `backend/server.py`（改） | `/api/direct` 接收 `shots_mode`（free / sequence） |
+| `web/index.html` `web/app.js` | 对话框下方新增「打乱镜头」开关（默认勾选），随请求发送 `shots_mode` |
+| `README.md` | 功能新增「卡点混剪」小节 |
+
+### 转场时长补偿（音乐对拍的关键）
+转场用 xfade 叠画面，每叠一处总长短 d。老做法是把 d 压到 0.2s 以内减少误差。
+现在每段多切「下一处转场的时长」，叠完后总长正好等于槽位之和：
+`Σ(slot_i + d_i) − Σd_i = Σslot_i`，音乐不会越走越偏。
+
+### 验证（本机实跑）
+- 基准素材：12 个镜头 × 5s、120BPM 点拍、60s
+  → 排 21 个镜头、**顺序打乱**、**入点零重复**、5 类转场（circleopen 7 / radial 5 / dissolve 3 / fade 3 / pixelize 2）、成片 19.52s（目标 20s）
+- `projects/test_rough.mp4`：9 → 13 段，4 类转场，渲染 3.0s，成片 14.28s
+- 14 种 xfade 类型逐个实测，本机 ffmpeg（imageio v9.0.2）全部支持
+- 回归：`test_director` 90 / `test_pacing` 58 / `test_cut_precision` 58 / `test_transitions_e2e` 12 /
+  `test_step3_qa` 267 / `test_autocut_fx` 88，全绿
+
+### 已知边界
+- 仍没有真实拍摄素材，打分权重（清晰度 0.34 / 运动 0.30 / 明暗 0.16 / 饱和 0.08 / 人脸 0.12）是经验值
+- 镜头不够时允许复用（同一入点已加重罚 −0.70），短素材仍会重复
+- 「打乱镜头」只作用于卡点/混剪风格；口播、通用粗剪不排序
+- 效果页手动选「全片叠化」等具体类型时，不启用逐接缝编排（用户点名优先）

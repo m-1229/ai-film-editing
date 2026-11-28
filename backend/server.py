@@ -1027,6 +1027,10 @@ def api_direct():
             intent, source = director.parse_demand(text)
             # 面板设置只在「这句话里没提」的时候才生效，说了话就以话为准
             _merge_effects(intent, effects)
+            # 混剪排镜方式：free 打乱 / sequence 保持原顺序
+            shots_mode = str(data.get("shots_mode") or "").strip()
+            if shots_mode in ("free", "sequence"):
+                intent["shots_mode"] = shots_mode
             brief = director.describe(intent).split("\n")[0]
             update_job(jid, progress=3, message=brief[:46])
 

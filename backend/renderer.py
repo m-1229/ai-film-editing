@@ -252,10 +252,18 @@ TRANSITIONS = {
     "circle": "circleopen",
     "pixel": "pixelize",
     "smooth": "smoothleft",
+    # 混剪编排用的补充类型：更短、更有方向感
+    "radial": "radial",
+    "circleclose": "circleclose",
+    "smoothup": "smoothup",
+    "hblur": "hblur",
+    "diagtl": "diagtl",
 }
 TRANSITION_LABEL = {
     "fade": "叠化", "dissolve": "溶解", "black": "黑场过渡", "white": "白场过渡",
-    "wipe": "擦除", "slide": "滑动", "circle": "圆形展开", "pixel": "像素化", "smooth": "平滑推移",
+    "wipe": "擦除", "slide": "滑动", "circle": "圆形展开", "pixel": "像素化",
+    "smooth": "平滑推移", "radial": "径向扫过", "circleclose": "圆形收拢",
+    "smoothup": "上推", "hblur": "横向模糊", "diagtl": "斜向切入",
 }
 
 
@@ -754,10 +762,20 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
             if not t:
                 seams = [{"type": "hard", "duration": 0.0}] * (n - 1)
             elif auto:
-                report(46, "看一眼前后画面，安排转场…")
-                # 卡点成片叠转场会吃掉时长，音乐跟画面越走越偏，压到 0.2s 以内
-                seams = pacing.plan_seams(
-                    parts, segs, cap=(pacing.BEAT_CAP if audio_mode == "full" else None))
+                given = t.get("seams")
+                if isinstance(given, list) and len(given) == n - 1:
+                    # 混剪编排已经算好每处转场（类型 + 时长），直接用
+                    report(46, "按编排好的转场拼接…")
+                    seams = [{
+                        "type": str(s.get("type") or "hard"),
+                        "duration": float(s.get("duration") or 0),
+                        "reason": s.get("reason") or "",
+                    } for s in given]
+                else:
+                    report(46, "看一眼前后画面，安排转场…")
+                    # 卡点成片叠转场会吃掉时长，音乐跟画面越走越偏，压到 0.2s 以内
+                    seams = pacing.plan_seams(
+                        parts, segs, cap=(pacing.BEAT_CAP if audio_mode == "full" else None))
             elif hard_only:
                 # 只要首尾淡入淡出：接缝全硬切
                 seams = [{"type": "hard", "duration": 0.0}] * (n - 1)

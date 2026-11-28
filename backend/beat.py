@@ -150,12 +150,50 @@ def _beat_times(env, fps, bpm, duration):
     return times
 
 
-def detect_beats(video_path, duration=0.0):
-    """返回 {ok, bpm, beats[], reason}
+def _beat_levels(env, fps, beats):
+    """给每个拍点分强弱，并按 4/4 标出小节第一拍
 
+    强弱只看「这一拍的起音能量相对整段中位数」：
+    >=1.35 倍算强拍，<=0.75 倍算弱拍，其余是中拍。
+    小节相位是近似的——拍网格已经对齐到能量最大的相位，这里按 4 拍分组。
+    """
+    if env.size == 0 or not beats:
+        return []
+
+    vals = []
+    for t in beats:
+        i = int(round(float(t) * fps))
+        a, b = max(0, i - 2), min(env.size, i + 3)
+        vals.append(float(env[a:b].max()) if b > a else 0.0)
+
+    q30, q70 = np.percentile(np.array(vals), 30), np.percentile(np.array(vals), 70)
+    med = float(np.median(vals)) or 1e-9
+    out = []
+    for k, t in enumerate(beats):
+        v = vals[k]
+        # 相对分位数比「相对中位数」稳：整轨偏安静时也不会全判成强拍
+        if v >= q70 and v > med:
+            level = 2
+        elif v <= q30:
+            level = 0
+        else:
+            level = 1
+        out.append({
+            "t": float(t),
+            "level": level,
+            "bar": (k % 4 == 0),
+            "energy": round(v, 5),
+        })
+    return out
+
+
+def detect_beats(video_path, duration=0.0):
+    """返回 {ok, bpm, beats[], detail[], reason}
+
+    detail 与 beats 一一对应，多带 level（2 强 / 1 中 / 0 弱）和 bar（小节首拍）。
     没有音轨 / 几乎静音 / 检测失败都返回 ok=False，调用方要用兜底节奏。
     """
-    result = {"ok": False, "bpm": 0.0, "beats": [], "reason": ""}
+    result = {"ok": False, "bpm": 0.0, "beats": [], "detail": [], "reason": ""}
     tmp = None
     try:
         tmp = _extract_wav(video_path)
@@ -183,7 +221,8 @@ def detect_beats(video_path, duration=0.0):
             result["reason"] = "节拍点太少，判断不出节奏"
             return result
 
-        result.update(ok=True, bpm=round(bpm, 1), beats=beats, reason="")
+        result.update(ok=True, bpm=round(bpm, 1), beats=beats,
+                      detail=_beat_levels(env, fps, beats), reason="")
         return result
     except Exception as e:
         result["reason"] = str(e)
