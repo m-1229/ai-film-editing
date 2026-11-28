@@ -1538,6 +1538,10 @@ def _beat_plan_arranged(analysis, intent, video_path, dur, info, arranged, progr
             "avg_score": meta.get("avg_score"),
             "transitions": meta.get("transition_count"),
             "transition_kinds": kinds,
+            "story": meta.get("story") or "",
+            "sizes": meta.get("sizes") or [],
+            "size_jumps": meta.get("size_jumps"),
+            "avg_seam": meta.get("avg_seam"),
             "note": note or short,
         },
         "seams": seams,
@@ -1933,6 +1937,10 @@ def describe(intent, plan=None):
             bits.append(f"每 {per} 拍换一个镜头")
         else:
             bits.append("每 2 拍换一个镜头")
+        # 排镜是按景别曲线走的，把走向说出来，用户才知道这不是随机拼的
+        story = ((plan or {}).get("beat") or {}).get("story")
+        if story:
+            bits.append("镜头语言：" + story)
 
     # 字幕 / BGM / 变速 / 转场
     sub = intent.get("subtitle")
