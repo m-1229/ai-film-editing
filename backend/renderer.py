@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -80,7 +81,7 @@ def _mux_full_audio(src_video, out_video, progress_cb=None):
 def render_cut(video_path, out_path, keep_ranges, progress_cb=None, cancel_flag=None,
                threads=4, preset="medium", audio_mode="clip",
                speed=1.0, transition=None, bgm=None, subtitle=None,
-               frame=None, denoise=False, notes=None):
+               frame=None, denoise=False, notes=None, motions=None):
     """按保留区间渲染成片，progress_cb(percent, message)
 
     audio_mode:
@@ -89,6 +90,7 @@ def render_cut(video_path, out_path, keep_ranges, progress_cb=None, cancel_flag=
 
     frame: None | "blur" | "crop" | {"mode": "blur"|"crop"}（竖屏 9:16）
     denoise: 轻度降噪（只压人声原音轨，失败不阻断出片）
+    motions: 画面动画，[{"start","end","kind","strength"}]，start/end 用源片时间
     notes: 传一个 list 进来，能降级的地方会把原因写进去（调用方拼进 note）
 
     speed/transition/bgm/subtitle 是新增能力。所有渲染统一走 ffmpeg 管线：
@@ -99,16 +101,16 @@ def render_cut(video_path, out_path, keep_ranges, progress_cb=None, cancel_flag=
 
     from utils.ffmpeg_setup import ensure_ffmpeg
     if not ensure_ffmpeg():
-        if frame or denoise:
-            # 兜底路径做不到竖屏/降噪，说清楚，别让用户以为生效了
-            _note(notes, "ffmpeg 不可用，竖屏画幅和降噪这次没做")
+        if frame or denoise or motions:
+            # 兜底路径做不到竖屏/降噪/动画，说清楚，别让用户以为生效了
+            _note(notes, "ffmpeg 不可用，竖屏画幅、降噪和画面动画这次没做")
         return _render_moviepy(video_path, out_path, keep_ranges, progress_cb=progress_cb,
                                cancel_flag=cancel_flag, threads=threads, preset=preset,
                                audio_mode=audio_mode)
     return _render_ffmpeg(video_path, out_path, seps, progress_cb=progress_cb,
                           cancel_flag=cancel_flag, preset=preset, audio_mode=audio_mode,
                           transition=transition, bgm=bgm, subtitle=subtitle,
-                          frame=frame, denoise=denoise, notes=notes)
+                          frame=frame, denoise=denoise, notes=notes, motions=motions)
 
 
 def _note(notes, msg):
@@ -390,6 +392,9 @@ def _slice_segment(exe, src, dst, start, dur, speed, has_audio, fps, preset, can
     注意 -t 必须放在 -i 之后：放在前面是「限制读取时长」，遇到关键帧稀疏的
     素材（比如拼接出来的、长 GOP 的录屏），-ss 只能落到前一个关键帧上，
     读不满就凑出一段超长画面——实测取 0.9s 能切出 1.84s。
+
+    画面动画不在这里做：zoompan 和 -ss/-t 的时间基纠缠在一起，
+    实测会多吐或少吐一帧，把下一段的首帧顶掉。动画统一放在拼接那一步。
     """
     args = ["-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{dur:.3f}"]
@@ -417,6 +422,29 @@ def _slice_segment(exe, src, dst, start, dur, speed, has_audio, fps, preset, can
              "-pix_fmt", "yuv420p", "-video_track_timescale", "90000",
              str(dst)]
     _xff(exe, args, "切片段", cancel_flag)
+
+
+def _apply_motion(exe, src, dst, chain, fps, preset, cancel_flag=None, has_audio=True):
+    """给单独成组的那一段加画面动画
+
+    组内多段走 _concat_plain 的 filtergraph，只有「自成一组」的段需要先落成文件
+    再喂给 xfade。这里用 -shortest 让音视频同时收尾，免得 xfade 算 offset 时偏差。
+    """
+    args = ["-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+            "-map", "0:v:0"]
+    if has_audio:
+        args += ["-map", "0:a:0"]
+    args += ["-vf", str(chain), "-shortest"]
+    if fps:
+        args += ["-r", f"{float(fps):g}"]
+    args += ["-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+             "-pix_fmt", "yuv420p", "-video_track_timescale", "90000",
+             "-avoid_negative_ts", "make_zero"]
+    if has_audio:
+        args += ["-c:a", "aac", "-b:a", "192k",
+                 "-af", "aresample=async=1:first_pts=0"]
+    args.append(str(dst))
+    _xff(exe, args, "加画面动画", cancel_flag)
 
 
 def _audio_fmt(info):
@@ -463,28 +491,61 @@ def _cut_afade(dur, fade=None):
 
 def _concat_plain(exe, parts, out, has_audio, crf=18, preset="medium",
                   cancel_flag=None, afmt=None, fade_in=0.0, fade_out=0.0, total=0.0,
-                  lengths=None):
+                  lengths=None, motions=None, fps=None, size=None):
     """硬切拼接（可带首尾淡入淡出）
 
     淡入淡出必须在这一步做掉：以前只在「有转场」那条路上加，
     结果自动模式判断成「这次全是硬切」时，片头片尾的淡入淡出就丢了。
+
+    motions: {段索引: {"kind","strength"}}，画面动画直接在 filtergraph 里做。
+    不能先单独编码成文件再拼：concat 会校验每段的音视频流从同一点起算，
+    动画段多出来的那点偏差会让它在第 3、4 段时判定「流提前结束」，
+    整条拼接直接失败（-22 Invalid argument）。
     """
+    from backend import motion as mo
+
     args = ["-y", "-hide_banner", "-loglevel", "error"]
     for p in parts:
         args += ["-i", str(p)]
     n = len(parts)
     vlab = "[vraw]"
+
+    # 每段视频先过动画（没动画的走 null），再把长度钉死到 lengths[i]：
+    # concat 要求每段音视频严格等长，zoompan 输出偶尔比音频短一帧，
+    # 到第 3、4 段就会判「流提前结束」。tpad 克隆末帧兜底，trim 精确收尾。
+    vpre = []
+    for i in range(n):
+        mv = (motions or {}).get(i)
+        chain = "null"
+        if mv and fps and size and size[0] > 0 and size[1] > 0:
+            dur = lengths[i] if (lengths and i < len(lengths)) else 0.0
+            got = mo.filter_for(mv["kind"], mv.get("strength", 0.5), dur, fps,
+                                size[0], size[1])
+            if got:
+                chain = got
+        if lengths and i < len(lengths) and lengths[i] > 0.02:
+            d = float(lengths[i])
+            chain += (f",tpad=stop_mode=clone:stop_duration=0.5"
+                      f",trim=duration={d:.4f},setpts=PTS-STARTPTS")
+        vpre.append(f"[{i}:v]{chain}[v{i}]")
+
     if has_audio:
         def _ain(i):
             base = afmt or "anull"
             dur = lengths[i] if (lengths and i < len(lengths)) else 0.0
-            return f"[{i}:a]{base}{_cut_afade(dur)}[a{i}]"
+            tail = ""
+            if dur > 0.02:
+                tail = f",atrim=duration={float(dur):.4f},asetpts=PTS-STARTPTS"
+            return f"[{i}:a]{base}{_cut_afade(dur)}{tail}[a{i}]"
 
         pre = ";".join(_ain(i) for i in range(n))
-        fc = pre + ";" + "".join(f"[{i}:v][a{i}]" for i in range(n)) + \
-            f"concat=n={n}:v=1:a=1[vraw][a]"
+        fc = (pre + ";" + ";".join(vpre) + ";"
+              + "".join(f"[v{i}][a{i}]" for i in range(n))
+              + f"concat=n={n}:v=1:a=1[vraw][a]")
     else:
-        fc = "".join(f"[{i}:v]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vraw]"
+        fc = (";".join(vpre) + ";"
+              + "".join(f"[v{i}]" for i in range(n))
+              + f"concat=n={n}:v=1:a=0[vraw]")
 
     vf = _fade_filter(fade_in, fade_out, total)
     if vf:
@@ -564,7 +625,8 @@ def _concat_xfade(exe, parts, lengths, out, has_audio, kind="fade", dur=0.5,
 
 
 def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="medium",
-                  cancel_flag=None, afmt=None, fade_in=0.0, fade_out=0.0, work=None):
+                  cancel_flag=None, afmt=None, fade_in=0.0, fade_out=0.0, work=None,
+                  motions=None, fps=None, size=None):
     """混合拼接：组内硬切、组间转场
 
     为什么分两遍：concat 滤镜出来的流帧率标记是 0/1，直接喂给 xfade 会报
@@ -572,8 +634,13 @@ def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="me
     concat 成一个文件（帧率信息正常落进容器），再用 xfade 把组串起来。
     全硬切或全转场时只有一遍，不会多编码。
 
+    motions: {段索引: {"kind","strength"}}。组内多段交给 _concat_plain 的
+    filtergraph 处理；自成一组的那一段先单独编码一次（xfade 对时长容错，
+    不怕那点音视频偏差）。
+
     返回 (成片时长, 每个接缝的实际重叠秒数)。
     """
+    from backend import motion as mo
     from backend import pacing
 
     n = len(parts)
@@ -587,13 +654,31 @@ def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="me
     group_files, group_lens = [], []
     for gi, g in enumerate(groups):
         if len(g) == 1:
-            group_files.append(parts[g[0]])
-            group_lens.append(lengths[g[0]])
+            k = g[0]
+            src = parts[k]
+            mv = (motions or {}).get(k)
+            if mv and fps and size and size[0] > 0 and size[1] > 0:
+                chain = mo.filter_for(mv["kind"], mv.get("strength", 0.5),
+                                      lengths[k], fps, size[0], size[1])
+                if chain:
+                    anim = work / f"anim{gi}.mp4"
+                    try:
+                        _apply_motion(exe, src, anim, chain, fps, preset,
+                                      cancel_flag, has_audio=has_audio)
+                        if anim.exists() and anim.stat().st_size > 0:
+                            src = anim
+                    except Exception:
+                        pass          # 动画失败就退回原画面，不影响出片
+            group_files.append(src)
+            group_lens.append(lengths[k])
             continue
+
         piece = work / f"grp{gi}.mp4"
+        sub = {j: motions[g[j]] for j in range(len(g)) if motions and g[j] in motions}
         _concat_plain(exe, [parts[k] for k in g], piece, has_audio, crf=crf,
                       preset=preset, cancel_flag=cancel_flag, afmt=afmt,
-                      lengths=[lengths[k] for k in g])
+                      lengths=[lengths[k] for k in g],
+                      motions=sub or None, fps=fps, size=size)
         if not piece.exists():
             raise RuntimeError(f"第 {gi + 1} 组拼接失败")
         group_files.append(piece)
@@ -681,7 +766,7 @@ def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="me
 
 def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=None,
                    preset="medium", audio_mode="clip", transition=None, bgm=None,
-                   subtitle=None, frame=None, denoise=False, notes=None):
+                   subtitle=None, frame=None, denoise=False, notes=None, motions=None):
     """新管线：切片 → 拼接（可带转场）→ 降噪 → 换 BGM → 转竖屏 → 烧字幕
 
     每一步都独立可测，出错能定位到具体环节，不会糊成一句「渲染失败」。
@@ -690,6 +775,7 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
     import tempfile
 
     from backend import audio_fx
+    from backend import motion as mo
     from backend import pacing
     from backend import subtitle as sub
 
@@ -727,6 +813,11 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
         # ---- 1. 切片 ----
         n = len(segs)
         report(2, f"准备 {n} 个片段…")
+        # 动画按源片时间区间挂到片段上，一段只认一个，不叠加
+        mplan = mo.plan_for_segments(motions, segs)
+        if motions and not mplan:
+            _note(notes, "画面动画的时间段没落在任何保留片段里，这次没加")
+        size = (info.get("width") or 0, info.get("height") or 0)
         for i, s in enumerate(segs):
             bail()
             dst = work / f"p{i:04d}.mp4"
@@ -738,6 +829,10 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
             parts.append(dst)
             lengths.append(dur / s["speed"])
             report(2 + 44 * (i + 1) / n, f"切片段 {i + 1}/{n}")
+        # 画面动画不在这里做：交给拼接那一步的 filtergraph，和音频同一条命令，
+        # 才不会有「某段音视频起点不一致」导致的拼接失败。
+        if mplan:
+            report(47, f"{len(mplan)} 段带画面动画")
 
         bail()
         # ---- 2. 拼接 ----
@@ -748,10 +843,13 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
         fade_in, fade_out = pacing.fades_of(t, total_out)
 
         if n == 1:
-            if fade_in > 0.05 or fade_out > 0.05:
-                _fade_only(exe, parts[0], merged, fade_in, fade_out, total_out,
-                           preset=preset, cancel_flag=cancel_flag)
-                report(56, "只有一段，加了首尾淡入淡出")
+            if mplan or fade_in > 0.05 or fade_out > 0.05:
+                # 单段也要走一遍 filtergraph：动画和淡入淡出都在这里加上
+                _concat_plain(exe, parts, merged, keep_seg_audio, preset=preset,
+                              cancel_flag=cancel_flag, afmt=afmt,
+                              fade_in=fade_in, fade_out=fade_out, total=total_out,
+                              lengths=lengths, motions=mplan, fps=fps, size=size)
+                report(56, "只有一段，加了效果")
             else:
                 shutil.copy2(parts[0], merged)
                 report(56, "只有一段，不用拼接")
@@ -789,7 +887,8 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
                 total_out, ovs = _concat_mixed(
                     exe, parts, lengths, seams, merged, keep_seg_audio,
                     preset=preset, cancel_flag=cancel_flag, afmt=afmt,
-                    fade_in=fade_in, fade_out=fade_out, work=work)
+                    fade_in=fade_in, fade_out=fade_out, work=work,
+                    motions=mplan, fps=fps, size=size)
             else:
                 if auto:
                     report(52, "这次都是硬切，不加转场…")
@@ -798,7 +897,7 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
                 _concat_plain(exe, parts, merged, keep_seg_audio, preset=preset,
                               cancel_flag=cancel_flag, afmt=afmt,
                               fade_in=fade_in, fade_out=fade_out, total=total_out,
-                              lengths=lengths)
+                              lengths=lengths, motions=mplan, fps=fps, size=size)
                 seams = [{"type": "hard", "duration": 0.0}] * (n - 1)
         report(72, "画面拼接完成")
 

@@ -1349,6 +1349,9 @@ const FX_DEFAULT = () => ({
     on: false, type: "auto", duration: 0.5,
     fade_in: 0.4, fade_out: 0.5, fadeTouched: false,
   },
+  // 画面动画：让指定片段里的画面推近/拉远/抖动/摆动
+  // 每项 { start, end, kind, strength }，时间为成片时间（秒）
+  motion: [],
   cues: [],
   cuesFrom: "",
 });
@@ -1423,6 +1426,7 @@ function fxSync() {
   $("#fxTransOn").checked = !!fx.transition.on;
   $("#fxTransBody").classList.toggle("hidden", !fx.transition.on);
   fxTransLabel();
+  fxMotionSync();
 
   const st = $("#subStatus");
   if (fx.cues.length) {
@@ -1452,6 +1456,44 @@ const FX_FRAME_NOTE = {
   blur: "竖屏输出 1080×1920：原画面完整放进中间，四周补虚化背景，口播最稳。",
   crop: "竖屏输出 1080×1920：放大后只留中间一条，人不在正中间就别用这个。",
 };
+
+// 画面动画：列表里每条是一段「成片时间 + 动画类型」
+const MOTION_LABEL = {
+  zoom_in: "推近", zoom_out: "拉远", punch: "冲击",
+  shake: "抖动", swing: "摆动", drift: "平移",
+};
+
+function fxMotionSync() {
+  const fx = state.fx;
+  if (!fx) return;
+  const list = $("#fxMotionList");
+  const items = fx.motion || [];
+  list.innerHTML = "";
+  items.forEach((m, i) => {
+    const row = document.createElement("div");
+    row.className = "fx-motion-item";
+
+    const range = document.createElement("b");
+    range.textContent = `${Number(m.start).toFixed(1)}–${Number(m.end).toFixed(1)}s`;
+
+    const txt = document.createElement("span");
+    txt.textContent = `${MOTION_LABEL[m.kind] || m.kind} ${Math.round(Number(m.strength) * 100)}%`;
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "fx-motion-rm";
+    rm.textContent = "×";
+    rm.title = "删掉这一段";
+    rm.addEventListener("click", () => {
+      state.fx.motion.splice(i, 1);
+      fxMotionSync();
+    });
+
+    row.append(range, txt, rm);
+    list.appendChild(row);
+  });
+  $("#fxMotionHint").textContent = items.length ? `已加 ${items.length} 段` : "未添加";
+}
 
 function fxPayload() {
   const fx = state.fx || FX_DEFAULT();
@@ -1488,6 +1530,13 @@ function fxPayload() {
       fade_in: fadeOn ? Number(tr.fade_in != null ? tr.fade_in : 0.4) : 0,
       fade_out: fadeOn ? Number(tr.fade_out != null ? tr.fade_out : 0.5) : 0,
     },
+    // 后端只认 {start,end,kind,strength}，这里原样传（round 一下防浮点尾巴）
+    motion: (fx.motion || []).map((m) => ({
+      start: Math.round(Number(m.start) * 100) / 100,
+      end: Math.round(Number(m.end) * 100) / 100,
+      kind: m.kind,
+      strength: Math.round(Number(m.strength) * 100) / 100,
+    })),
   };
 }
 
@@ -2110,6 +2159,32 @@ function fxBind() {
     state.fx.transition.fade_out = Number(e.target.value) / 10;
     state.fx.transition.fadeTouched = true;
     fxTransLabel();
+  });
+
+  // ---- 画面动画 ----
+  $("#fxMotionStrength").addEventListener("input", (e) => {
+    $("#fxMotionStrengthVal").textContent = (Number(e.target.value) / 100).toFixed(1);
+  });
+
+  $("#btnMotionAdd").addEventListener("click", () => {
+    const start = Math.max(0, Number($("#fxMotionStart").value) || 0);
+    const end = Math.max(0, Number($("#fxMotionEnd").value) || 0);
+    const hint = $("#fxMotionHint");
+
+    if (end - start < 0.3) {
+      hint.textContent = "结束要比起始大";
+      hint.style.color = "#b83a52";
+      setTimeout(() => { hint.style.color = ""; fxMotionSync(); }, 2200);
+      return;
+    }
+    if (!state.fx.motion) state.fx.motion = [];
+    state.fx.motion.push({
+      start, end,
+      kind: $("#fxMotionType").value,
+      strength: Number($("#fxMotionStrength").value) / 100,
+    });
+    state.fx.motion.sort((a, b) => a.start - b.start);
+    fxMotionSync();
   });
 }
 

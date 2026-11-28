@@ -973,6 +973,31 @@ button { font-family: inherit; cursor: pointer; }
 .fx-note.warn { color: #b8791a; }
 .fx-note.err { color: #b83a52; }
 
+/* 画面动画：秒数输入 + 已添加的区间列表 */
+.fx-num {
+  width: 52px; height: 26px; flex: none;
+  border: 1px solid var(--line); border-radius: 7px;
+  background: #fff; color: var(--ink); font-family: inherit;
+  font-size: 11.5px; padding: 0 6px; outline: none;
+  font-variant-numeric: tabular-nums;
+}
+.fx-num:focus { border-color: #c3c2f0; box-shadow: 0 0 0 3px rgba(91,91,214,.08); }
+.fx-tilde, .fx-unit { font-size: 11.5px; color: var(--ink-3); flex: none; }
+.fx-mini { height: 26px; padding: 0 10px; font-size: 11.5px; flex: none; }
+.fx-motion-list { display: flex; flex-direction: column; gap: 4px; }
+.fx-motion-list:empty { display: none; }
+.fx-motion-item {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 8px; border-radius: 7px;
+  background: var(--accent-soft); font-size: 11.5px; color: var(--ink-2);
+}
+.fx-motion-item b { font-weight: 500; color: var(--accent); font-variant-numeric: tabular-nums; }
+.fx-motion-rm {
+  margin-left: auto; border: 0; background: none; padding: 0 2px;
+  color: var(--ink-3); cursor: pointer; font-size: 14px; line-height: 1;
+}
+.fx-motion-rm:hover { color: #b83a52; }
+
 .fx-switch {
   position: relative; width: 34px; height: 20px; flex: none;
 }

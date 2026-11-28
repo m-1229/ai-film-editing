@@ -536,6 +536,47 @@ def _frame_cfg(spec):
     return {"mode": mode}
 
 
+def _motion_cfg(raw):
+    """画面动画 → [{"start","end","kind","strength"}]
+
+    兼容三种写法，老前端不发这个字段就返回空列表，渲染结果与以前一致：
+      {"kind": "zoom_in", "start": 3, "end": 8, "strength": 0.6}
+      [{"kind": ...}, ...]
+      {"on": false, "items": [...]}   （整块关掉时不出动画）
+    """
+    from backend.motion import MOTION_LABEL
+
+    if not raw:
+        return []
+    if isinstance(raw, dict) and "items" in raw:
+        if raw.get("on") is False:
+            return []
+        raw = raw.get("items") or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+
+    out = []
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        kind = str(m.get("kind") or m.get("type") or "").strip().lower()
+        if kind not in MOTION_LABEL:
+            continue
+        try:
+            s = float(m.get("start") if m.get("start") is not None else 0)
+            e = float(m.get("end") if m.get("end") is not None else 0)
+            st = float(m.get("strength") if m.get("strength") is not None else 0.5)
+        except (TypeError, ValueError):
+            continue
+        if e <= s:
+            continue
+        out.append({"start": round(s, 3), "end": round(e, 3), "kind": kind,
+                    "strength": max(0.0, min(1.0, st))})
+    return out
+
+
 def _render_options(effects, cues_in):
     """效果配置 → 渲染参数。返回 (opts, problems)
 
@@ -587,6 +628,8 @@ def _render_options(effects, cues_in):
         "frame": _frame_cfg(effects.get("frame")),
         # 轻度降噪：只压人声原音轨，缺省 False
         "denoise": bool(effects.get("denoise")),
+        # 画面动画：缺省空列表，不影响既有行为
+        "motion": _motion_cfg(effects.get("motion")),
     }
     return opts, problems
 
@@ -645,6 +688,7 @@ def api_render():
                 subtitle=opts["subtitle"],
                 frame=opts["frame"],
                 denoise=opts["denoise"],
+                motions=opts.get("motion") or [],
                 notes=render_notes,
             )
             if is_cancelled(jid):
@@ -810,6 +854,7 @@ def api_autocut():
                 duration = float(analysis.get("duration") or 0)
                 wants_fx = (fx_sub or fx_norm or fx_bgm or fx_frame or fx_denoise
                             or abs(opts["speed"] - 1.0) > 1e-6
+                            or bool(opts.get("motion"))
                             or bool(opts.get("transition")))
                 if wants_fx and duration > 0.05:
                     # 时间上没剪点，但字幕/归一/BGM/竖屏还得落到画面上：整条走一遍渲染
@@ -818,7 +863,8 @@ def api_autocut():
                                audio_mode="clip", speed=opts["speed"],
                                transition=opts["transition"], bgm=opts["bgm"],
                                subtitle=opts["subtitle"], frame=fx_frame,
-                               denoise=fx_denoise, notes=render_notes)
+                               denoise=fx_denoise,
+                               motions=opts.get("motion") or [], notes=render_notes)
                 else:
                     # 没效果可加（或拿不到时长）：原片直接复制，最快
                     shutil.copy2(path, out)
@@ -828,7 +874,8 @@ def api_autocut():
                            audio_mode="clip", speed=opts["speed"],
                            transition=opts["transition"], bgm=opts["bgm"],
                            subtitle=opts["subtitle"], frame=fx_frame,
-                           denoise=fx_denoise, notes=render_notes)
+                           denoise=fx_denoise,
+                           motions=opts.get("motion") or [], notes=render_notes)
             # 渲染里降级的地方（比如降噪失败）也要让人看见
             notes.extend(render_notes)
 
