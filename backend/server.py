@@ -69,6 +69,8 @@ def update_job(jid, **kw):
                 if kw["progress"] < prev:
                     kw["progress"] = prev
             job.update(kw)
+            if kw.get("status") in ("done", "error", "cancelled"):
+                job["finished"] = time.time()
 
 
 def job_state(jid):
@@ -85,7 +87,8 @@ def is_cancelled(jid):
 def _clean_old_jobs(max_age=3600):
     now = time.time()
     with _JOBS_LOCK:
-        for k in [k for k, v in _JOBS.items() if now - v["created"] > max_age]:
+        for k in [k for k, v in _JOBS.items()
+                  if v["status"] != "running" and now - v.get("finished", v["created"]) > max_age]:
             _JOBS.pop(k, None)
 
 
@@ -1036,10 +1039,143 @@ def _sub_style(spec):
     return st
 
 
+def _finish_talking_review(jid, draft, change=None):
+    from backend import talking_head
+
+    plan = talking_head.plan_for_points(draft["points"], draft["intent"],
+                                       draft["analysis"]["duration"])
+    if not plan["keep_ranges"]:
+        raise ValueError("当前方案会剪掉整条素材，请保留至少一段。")
+    points = [p for p in draft["points"] if p["id"] in draft["key_ids"]]
+    reply = ("我按说话停顿、词边界和镜头变化排好了口播粗剪。"
+             if points else "没找到有足够依据的自动剪点，先保留原片。")
+    if change is not None:
+        technique = talking_head.TECHNIQUES[change["technique"]] if change["enabled"] else "保留原片"
+        reply = f"第 {change['id']} 处已调整为「{technique}」。"
+        if change["enabled"] and change["technique_reason"] == "按你的要求保留更多气口":
+            reply += "这处多留了一点气口。"
+    if draft["note"]:
+        reply += "\n" + draft["note"]
+    if plan.get("target_note"):
+        reply += "\n" + plan["target_note"]
+    update_job(jid, status="done", progress=100, message="口播方案待确认", _draft=draft,
+               result={"review_id": jid, "points": points, "reply": reply, "no_render": True,
+                       "plan": plan, "analysis": draft["analysis"], "cues": draft["cues"],
+                       "kept": plan["after"], "removed": plan["saved"]})
+
+
+@app.post("/api/direct/review")
+def api_direct_review():
+    from backend import talking_head
+    from backend.renderer import RenderCancelled, render_cut
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="缺少口播方案请求。"), 400
+    review_id = data.get("review_id")
+    saved = job_state(review_id) if isinstance(review_id, str) else None
+    draft = saved.get("_draft") if saved else None
+    if not draft or not draft["source_key"] or _cache_key(data.get("path", "")) != draft["source_key"]:
+        return jsonify(ok=False, error="方案已过期或素材已改变，请重新分析。"), 409
+    action = data.get("action")
+    point = None
+    if action == "revise":
+        try:
+            points, change = talking_head.revision(draft["points"], str(data.get("text") or ""))
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        key_ids = draft["key_ids"]
+        if change["id"] not in key_ids:
+            key_ids = [*key_ids[:3], change["id"]]
+        jid = new_job("direct")
+        _finish_talking_review(jid, dict(draft, points=points, key_ids=key_ids), change)
+        return jsonify(ok=True, job=jid)
+    if action == "preview":
+        point = next((p for p in draft["points"] if p["id"] == data.get("point")), None)
+        if point is None:
+            return jsonify(ok=False, error="这个剪点编号不在当前方案里。"), 400
+    elif action != "render":
+        return jsonify(ok=False, error="请选择预览、修改或出片。"), 400
+
+    _clean_old_jobs()
+    jid = new_job("direct")
+    plan = saved["result"]["plan"]
+
+    def work():
+        staged = None
+        try:
+            from utils.ffmpeg_setup import ensure_ffmpeg
+
+            if not ensure_ffmpeg():
+                raise RuntimeError("口播方案需要 FFmpeg 才能按确认的剪点和手法渲染。")
+            path = draft["path"]
+            if _cache_key(path) != draft["source_key"]:
+                raise RuntimeError("素材已改变，请重新分析。")
+            options = draft["effects"]
+            notes = []
+            if point is not None:
+                segs, transition = talking_head.preview(point, plan)
+                destination = OUTPUT_DIR.parent / "cache" / "review" / f"{review_id}_{point['id']}.mp4"
+                subtitle = bgm = None
+            else:
+                segs, transition = plan["keep_ranges"], plan["transition"]
+                stamp = time.strftime("%m%d_%H%M%S")
+                destination = OUTPUT_DIR / f"{Path(path).stem}_口播粗剪_{stamp}_{jid}.mp4"
+                sub_cfg = plan.get("subtitle") or {}
+                subtitle = ({"cues": draft["cues"], "style": _sub_style(sub_cfg)}
+                            if sub_cfg.get("on") and draft["cues"] else None)
+                bgm_cfg = plan.get("bgm") or {}
+                bgm_path = (bgm_cfg.get("path") or _resolve_bgm(bgm_cfg)) if bgm_cfg.get("on") else None
+                bgm = dict(bgm_cfg, path=bgm_path) if bgm_path else None
+                if bgm_cfg.get("on") and not bgm:
+                    notes.append("没有找到选定的 BGM")
+                if sub_cfg.get("on") and not subtitle:
+                    notes.append("未识别到可用字幕")
+
+            if point is None or not destination.exists():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staged = destination.with_name(f".{jid}.mp4")
+                render_cut(path, str(staged), segs,
+                           progress_cb=lambda p, m="": update_job(jid, progress=p * 0.95, message=m),
+                           cancel_flag=lambda: is_cancelled(jid), transition=transition,
+                           subtitle=subtitle, bgm=bgm, frame=_frame_cfg(options.get("frame")),
+                           denoise=bool(options.get("denoise")), notes=notes,
+                           motions=_motion_cfg(plan.get("motion")) if point is None else None)
+                if point is None and options.get("normalize"):
+                    from backend import audio_fx
+
+                    try:
+                        audio_fx.set_volume(str(staged), str(staged), normalize=True)
+                    except Exception:
+                        notes.append("这次未能统一音量")
+                if is_cancelled(jid):
+                    raise RenderCancelled()
+                os.replace(staged, destination)
+            if point is not None:
+                result = {"preview_path": str(destination), "review_id": review_id,
+                          "preview_point": point["id"], "reply": "\n".join(notes)}
+            else:
+                result = dict(saved["result"], no_render=False, output=str(destination),
+                              name=destination.name, size_mb=round(destination.stat().st_size / 1048576, 2),
+                              reply="已按确认的口播方案出片。" + ("\n" + "\n".join(notes) if notes else ""))
+            update_job(jid, status="done", progress=100, message="预览已生成" if point else "口播成片完成",
+                       result=result)
+        except RenderCancelled:
+            update_job(jid, status="cancelled", message="已取消")
+        except Exception as exc:
+            update_job(jid, status="error", message="口播渲染失败", error=str(exc))
+        finally:
+            if staged:
+                staged.unlink(missing_ok=True)
+
+    threading.Thread(target=work, daemon=True).start()
+    return jsonify(ok=True, job=jid)
+
+
 @app.post("/api/direct")
 def api_direct():
     """按一句话需求剪片：理解需求 → 分析画面 → 排方案 →（可选）渲染"""
-    from backend import director
+    from backend import director, talking_head
     from backend.ai_analyzer import AIAnalyzer
     from backend.renderer import RenderCancelled, render_cut
 
@@ -1082,8 +1218,87 @@ def api_direct():
             # 1) 理解需求：这一步只看文字，不碰视频，几毫秒就出
             update_job(jid, progress=1, message="理解你的需求…")
             intent, source = director.parse_demand(text)
+            rule_intent = director.parse_demand_rules(text)
+            rule_style = rule_intent["style"]
+            delegated = talking_head.delegated(text) and rule_style in ("auto", "talking_head")
+            review = data.get("review") is True or delegated or intent.get("style") == "talking_head"
+            explicit_transition = rule_intent["transition"] or intent.get("transition")
+            if delegated:
+                # A list of suggestions can be parsed as one fixed transition.
+                explicit_transition = ({"on": False} if explicit_transition
+                                       and explicit_transition.get("on") is False else None)
+                intent["transition"] = explicit_transition
             # 面板设置只在「这句话里没提」的时候才生效，说了话就以话为准
             _merge_effects(intent, effects)
+            if (intent.get("style") == "beat" and explicit_transition is None
+                    and data.get("transition_touched") is False
+                    and not (effects.get("transition") or {}).get("on")):
+                intent["transition"] = None
+            if review:
+                intent["style"] = "talking_head"
+                if data.get("review") is True:
+                    if data.get("strength") in director.STRENGTHS:
+                        intent["strength"] = data["strength"]
+                    if isinstance(data.get("speech"), dict) and intent.get("speech") is None:
+                        intent["speech"] = {"on": True, "kinds": _speech_kinds(data["speech"])}
+                from backend import subtitle
+
+                source_key = _cache_key(path)
+                cache_key = (*source_key, "talking-head") if source_key else None
+                analysis = _cache_get(cache_key)
+                if analysis is None:
+                    analyzer = AIAnalyzer(path)
+                    analyzer.analyze(progress_cb=acb, cancel_flag=lambda: is_cancelled(jid),
+                                     min_silence=0.5, detect_duplicates=False)
+                    analysis = {"scenes": analyzer.scenes, "silent": analyzer.silent_segments,
+                                "static": analyzer.static_segments, "blank": analyzer.blank_segments,
+                                "redundant": [], "duration": round(analyzer.duration, 2),
+                                "fps": round(analyzer.fps, 2), "has_audio": analyzer.has_audio}
+                    _cache_put(cache_key, analysis)
+
+                segments, note = [], ""
+                if analysis["has_audio"]:
+                    try:
+                        segments = subtitle.transcribe(
+                            path, word_level=True, progress_cb=scb,
+                            cancel_flag=lambda: is_cancelled(jid))
+                    except subtitle.SubtitleCancelled:
+                        update_job(jid, status="cancelled", message="已取消")
+                        return
+                    except Exception as exc:
+                        note = f"转写失败，只按检测到的静音建议剪点。{str(exc)[:100]}"
+                if is_cancelled(jid):
+                    update_job(jid, status="cancelled", message="已取消")
+                    return
+                if not segments and not note:
+                    note = "没识别到口播内容，这次只使用静音和你指定的区间。"
+                from backend import speech_cut
+
+                speech = speech_cut.analyze(
+                    segments, intent.get("strength") or "standard",
+                    talking_head.speech_kinds(intent), duration=analysis["duration"])
+                speech["words"] = speech_cut.flatten_words(segments) if speech.get("word_level") else []
+                analysis = dict(analysis, speech=speech)
+                if segments and speech.get("note"):
+                    note = " ".join(filter(None, (note, speech["note"])))
+                cues = []
+                if (intent.get("subtitle") or {}).get("on"):
+                    cues = cues_in or subtitle.cues_from_transcription(segments, with_words=True)
+                mode = "hard" if explicit_transition and explicit_transition.get("on") is False else "auto"
+                if explicit_transition and explicit_transition.get("on"):
+                    mode = explicit_transition.get("type") or "auto"
+                    if mode not in talking_head.TECHNIQUES and mode != "auto":
+                        note = " ".join(filter(None, (note, "这个转场未用于口播方案，接缝按素材安排。")))
+                        mode = "auto"
+                points = talking_head.suggest(analysis, segments, intent, mode)
+                draft = {
+                    "path": str(Path(path).resolve()), "source_key": source_key,
+                    "analysis": _public_analysis(analysis), "intent": intent,
+                    "points": points, "key_ids": [p["id"] for p in talking_head.key_points(points)],
+                    "cues": cues, "effects": effects, "note": note,
+                }
+                _finish_talking_review(jid, draft)
+                return
             # 混剪排镜方式：free 打乱 / sequence 保持原顺序
             shots_mode = str(data.get("shots_mode") or "").strip()
             if shots_mode in ("free", "sequence"):
@@ -1359,6 +1574,7 @@ def api_job(jid):
     job = job_state(jid)
     if not job:
         return jsonify(ok=False, error="任务不存在"), 404
+    job.pop("_draft", None)
     return jsonify(ok=True, job=job)
 
 

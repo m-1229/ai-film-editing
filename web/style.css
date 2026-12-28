@@ -716,6 +716,10 @@ button { font-family: inherit; cursor: pointer; }
 .chat-gear:hover { color: var(--accent); border-color: #d5d4f5; }
 .chat-gear svg { width: 14px; height: 14px; }
 .chat-send { margin-left: auto; }
+.review-point { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; }
+.review-point p { margin: 4px 0; }
+.review-context { color: #565e73; }
+.review-preview { display: block; width: 100%; max-height: 250px; margin-top: 8px; border-radius: 6px; background: #111; }
 
 /* 卡点区间的颜色 */
 .band.beat { background: rgba(192, 38, 211, .30); border-color: rgba(192, 38, 211, .75); }

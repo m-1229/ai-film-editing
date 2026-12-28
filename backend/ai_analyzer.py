@@ -59,7 +59,7 @@ class AIAnalyzer:
             raise AIAnalyzer.Cancelled()
 
     # ---------------- 主流程 ----------------
-    def analyze(self, progress_cb=None, cancel_flag=None, min_silence=None):
+    def analyze(self, progress_cb=None, cancel_flag=None, min_silence=None, *, detect_duplicates=True):
         """min_silence: 静音检测的粒度（秒）。
 
         分析本身只负责「把所有停顿都找出来」，剪多狠由 autocut.decide 的
@@ -76,8 +76,9 @@ class AIAnalyzer:
         self.detect_silent_segments(
             min_silence=1.0 if min_silence is None else float(min_silence))
         self._check_cancel()
-        self.detect_redundant_segments()
-        self._drop_static_false_duplicates()
+        if detect_duplicates:
+            self.detect_redundant_segments()
+            self._drop_static_false_duplicates()
         self._check_cancel()
         self._report(98, "整理建议…")
         suggestions = self.get_suggestions()

@@ -17,6 +17,7 @@ const state = {
   rows: null,       // id -> 建议行里显示时间的元素，拖拽时局部更新用
   strength: "standard",
   typingEl: null,   // 对话里的「正在想」气泡
+  reviewId: null,   // 服务端保留的口播方案
   fx: null,         // 效果面板：字幕 / BGM / 变速 / 转场
 };
 
@@ -136,6 +137,8 @@ async function pickVideo() {
 
 async function loadVideo(path) {
   state.path = path;
+  state.reviewId = null;
+  syncReviewActions();
   state.analysis = null;
   state.plan = null;
   state.suggestions = [];
@@ -503,6 +506,10 @@ function removeItem(id) {
 /* ---------------- AI 粗剪 ---------------- */
 async function autocut() {
   if (state.busy || !state.path) return;
+  if (profileOn()) {
+    $('[data-tab="chat"]').click();
+    return sendChat("口播粗剪，按素材逐段决定剪法", true);
+  }
 
   setBusy(true);
   setProgress(0);
@@ -1147,10 +1154,10 @@ function dropTyping() {
   state.typingEl = null;
 }
 
-async function sendChat() {
+async function sendChat(presetText, review = false) {
   if (state.busy) return;
   const el = $("#chatText");
-  const text = (el.value || "").trim();
+  const text = (presetText || el.value || "").trim();
   if (!text) { el.focus(); return; }
   if (!state.path) {
     toast("先选一个视频，再告诉我想怎么剪", "error");
@@ -1160,6 +1167,14 @@ async function sendChat() {
 
   el.value = "";
   pushMsg("me", text);
+  if (!review && state.reviewId) {
+    if (/^(?:确认|就按这版剪|按这个方案剪|(?:(?:确认|可以|开始|现在|按这个方案)\s*)?(?:出片|出整片|生成成片|生成整片))[。！!]*$/.test(text)) {
+      return reviewAction(state.reviewId, "render");
+    }
+    if (!/^(?:重新剪|新方案|重新排)\s*[,，:：]\s*\S/.test(text)) {
+      return reviewAction(state.reviewId, "revise", { text });
+    }
+  }
 
   setBusy(true);
   setProgress(0);
@@ -1172,8 +1187,14 @@ async function sendChat() {
       path: state.path,
       text,
       render: $("#optRenderNow").checked,
+      review,
+      speech: review ? {
+        filler: !!$("#optFiller").checked, retake: !!$("#optRetake").checked,
+      } : undefined,
+      strength: review ? state.strength : undefined,
       // 混剪排镜方式：勾着=打乱重排，取消=按素材原顺序
       shots_mode: ($("#optShuffle") && !$("#optShuffle").checked) ? "sequence" : "free",
+      transition_touched: !!state.fx.transition.touched,
       effects: fxPayload(),
       cues: (state.fx && state.fx.subtitle.on) ? state.fx.cues : [],
     }),
@@ -1195,6 +1216,26 @@ async function sendChat() {
 }
 
 function onDirectDone(result) {
+  if (result.preview_path) {
+    if (state.reviewId !== result.review_id) return;
+    dropTyping();
+    const row = pushMsg("ai", result.reply || `第 ${result.preview_point} 处预览`);
+    const video = document.createElement("video");
+    video.className = "review-preview";
+    video.controls = true;
+    video.playsInline = true;
+    video.src = "/api/video?path=" + encodeURIComponent(result.preview_path);
+    row.querySelector(".bubble").appendChild(video);
+    setStatus("剪点预览已生成", "done");
+    chatScrollBottom();
+    return;
+  }
+  if (result.review_id && result.no_render) {
+    showTalkingReview(result);
+    return;
+  }
+  state.reviewId = result.review_id || null;
+  syncReviewActions();
   const an = result.analysis || {};
   const plan = result.plan || {};
   const intent = result.intent || {};
@@ -1266,6 +1307,87 @@ function onDirectDone(result) {
     setStatus("方案排好了，确认时间轴后点「按时间轴出片」", "done");
   }
   if (plan.warning) toast(plan.warning);
+}
+
+function syncReviewActions() {
+  $$("[data-review-id]").forEach((button) => {
+    button.disabled = button.dataset.reviewId !== state.reviewId;
+  });
+}
+
+async function reviewAction(reviewId, action, details = {}) {
+  if (state.busy || !state.path || reviewId !== state.reviewId) return;
+  setBusy(true);
+  setProgress(0);
+  pushTyping();
+  const response = await api("/api/direct/review", {
+    method: "POST",
+    body: JSON.stringify({ path: state.path, review_id: reviewId, action, ...details }),
+  });
+  if (!response.ok) {
+    dropTyping();
+    finishJob();
+    setProgress(null);
+    setStatus("口播方案待确认", "done");
+    pushMsg("ai", response.error || "没能执行这次操作，请重试。");
+    return;
+  }
+  state.job = { id: response.job, kind: "direct" };
+  setBusy(true);
+  pollJob();
+}
+
+function showTalkingReview(result) {
+  state.reviewId = result.review_id;
+  syncReviewActions();
+  dropTyping();
+  const row = pushMsg("ai", result.reply);
+  const bubble = row.querySelector(".bubble");
+  const techniques = { hard: "硬切", fade: "短叠化", dissolve: "溶解", black: "过黑" };
+  const button = (label, onClick, primary = false) => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = `btn btn-sm ${primary ? "btn-primary" : "btn-ghost"}`;
+    control.textContent = label;
+    control.dataset.reviewId = result.review_id;
+    control.addEventListener("click", onClick);
+    return control;
+  };
+  for (const point of result.points || []) {
+    const card = document.createElement("div");
+    card.className = "review-point";
+    const title = document.createElement("strong");
+    const technique = point.enabled ? `${point.label} · ${point.edge ? "裁切" : techniques[point.technique]}` : "保留原片";
+    title.textContent = `第 ${point.id} 处 · ${fmtPrecise(point.start)}–${fmtPrecise(point.end)} · ${technique}`;
+    const reason = document.createElement("p");
+    reason.textContent = point.enabled ? `${point.reason}。${point.technique_reason}` : "已放回这段素材";
+    card.append(title, reason);
+    if (point.before || point.after) {
+      const context = document.createElement("p");
+      context.className = "review-context";
+      context.textContent = [point.before, point.after].filter(Boolean).join(" → ");
+      card.append(context);
+    }
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    actions.append(
+      button("播放剪点", () => reviewAction(result.review_id, "preview", { point: point.id })),
+      button("修改这处", () => {
+        const input = $("#chatText");
+        input.value = `第 ${point.id} 处 `;
+        input.placeholder = "例如：第 2 处改成硬切 / 第 2 处保留";
+        input.focus();
+      }),
+    );
+    card.append(actions);
+    bubble.append(card);
+  }
+  const actions = document.createElement("div");
+  actions.className = "msg-actions";
+  actions.append(button("确认方案并出片", () => reviewAction(result.review_id, "render"), true));
+  bubble.append(actions);
+  setStatus("先看关键剪点，确认后再出片", "done");
+  chatScrollBottom();
 }
 
 /* ---- 大模型设置（可选） ---- */
@@ -1585,7 +1707,7 @@ function setProfile(on) {
 
     fxSync();
     if (btn) btn.classList.add("active");
-    toast("口播模式：剪停顿+口头禅、上字幕、硬切、统一音量");
+    toast("口播模式：点「AI 粗剪」生成关键剪点预览");
     return;
   }
 
@@ -2151,6 +2273,7 @@ function fxBind() {
   }));
 
   $("#fxTransOn").addEventListener("change", (e) => {
+    state.fx.transition.touched = true;
     state.fx.transition.on = e.target.checked;
     // 关掉转场 = 连首尾淡入淡出一起关，回到纯硬切（想只留淡入淡出就再拖一下滑块）
     state.fx.transition.fadeTouched = false;
@@ -2321,7 +2444,7 @@ function bind() {
   $$("#chatQuick button").forEach((b) => {
     b.addEventListener("click", () => {
       const t = $("#chatText");
-      t.value = b.dataset.text || b.textContent.trim();
+      t.value = (state.reviewId ? "重新剪，" : "") + (b.dataset.text || b.textContent.trim());
       t.focus();
     });
   });

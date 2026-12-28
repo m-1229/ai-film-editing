@@ -17,9 +17,10 @@
 """
 
 import math
+from pathlib import Path
 
 # 每个镜头内部取候选的位置（避开首尾，头部常有淡入/抖动）
-RATIOS = (0.15, 0.38, 0.60, 0.82)
+RATIOS = (0.0, 0.15, 0.38, 0.60, 0.82)
 
 MIN_SHOT = 0.5          # 短于这个数不算一个镜头
 MAX_SHOT_SCAN = 200     # 最多看这么多个镜头，控制特征提取耗时
@@ -70,10 +71,17 @@ def _frame_at(cap, t):
 
 
 def _cascade():
-    """人脸分类器；OpenCV 里带的那份，取不到就算了"""
-    try:
-        import cv2
+    """优先使用随项目分发的 YuNet，兼容缺少 Haar 分类器的 OpenCV。"""
+    import cv2
 
+    model = Path(__file__).resolve().parents[1] / "assets" / "yunet.onnx"
+    if model.is_file() and hasattr(cv2, "FaceDetectorYN"):
+        try:
+            # Windows 下部分 OpenCV 版本不能直接打开中文路径。
+            return cv2.FaceDetectorYN.create("onnx", model.read_bytes(), b"", (320, 320), 0.75)
+        except (cv2.error, OSError, TypeError):
+            pass
+    try:
         path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         c = cv2.CascadeClassifier(path)
         return None if c.empty() else c
@@ -92,9 +100,16 @@ def _face_box(cascade, frame):
     try:
         import cv2
 
+        if hasattr(cascade, "setInputSize"):
+            cascade.setInputSize((frame.shape[1], frame.shape[0]))
+            _, faces = cascade.detect(frame)
+            if faces is None or not len(faces):
+                return None
+            return max(faces, key=lambda face: face[2] * face[3])[:4]
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4,
-                                         minSize=(24, 24))
+        gray = cv2.equalizeHist(gray)
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=5,
+                                         minSize=(20, 20))
         if len(faces) == 0:
             return None
         return max(faces, key=lambda r: int(r[2]) * int(r[3]))
@@ -314,6 +329,20 @@ def shot_bounds(analysis, duration):
     return shots[:MAX_SHOT_SCAN]
 
 
+def _composition(frame, templates):
+    """用画面布局识别反复出现的机位，允许小幅曝光变化。"""
+    import cv2
+    import numpy as np
+
+    small = cv2.resize(frame, (16, 9), interpolation=cv2.INTER_AREA).astype(np.float32)
+    centered = small - small.mean()
+    for index, reference in enumerate(templates):
+        if np.abs(reference - centered).mean() < 13:
+            return index
+    templates.append(centered)
+    return len(templates) - 1
+
+
 def shot_pool(video_path, analysis, duration, progress_cb=None):
     """候选窗口列表：每个 dict 带 shot / start / shot_end / score / tag"""
     shots = shot_bounds(analysis, duration)
@@ -324,6 +353,7 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
     cascade = _cascade() if cap is not None else None
     out = []
     total = len(shots)
+    templates = []
 
     for k, (a, b, idx) in enumerate(shots):
         if progress_cb and (k % 5 == 0 or k == total - 1):
@@ -343,7 +373,9 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
                 })
             continue
 
-        box = _face_box(cascade, _frame_at(cap, a + (b - a) * 0.3))
+        middle = _frame_at(cap, a + (b - a) * 0.5)
+        box = _face_box(cascade, middle)
+        composition = _composition(middle, templates) if middle is not None else None
 
         frames = []
         for r in RATIOS:
@@ -361,9 +393,14 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
             prv = frames[i - 1][1] if i > 0 else None
             f2 = nxt if nxt is not None else prv
             score, tag, feats = _score(f1, f2, box)
+            if nxt is None and prv is not None:
+                feats["dir"] *= -1
+            if box is not None:
+                feats["cx"] = round(float(box[0] + box[2] / 2) / middle.shape[1], 3)
             out.append({
                 "shot": idx, "start": round(start, 3), "shot_end": round(b, 3),
                 "score": score, "tag": tag, "face": bool(box is not None),
+                "composition": composition,
                 **feats,
             })
 
@@ -377,34 +414,37 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
 
 # ---------------- 槽位 ----------------
 
-def make_slots(detail, bpm, target, per_beats):
-    """把节拍拆成槽位：小节首拍 2×、强拍 1×、弱拍 0.5×，形成疏密"""
-    step = 60.0 / max(30.0, float(bpm or 120.0))
+def make_slots(detail, bpm, target, per_beats, fps=25.0):
+    """Anchor cuts to absolute beat times, rounding boundaries once to video frames."""
+    step = 60 / max(30, float(bpm or 120))
     base = max(1, int(per_beats or 2))
-
-    slots, total, i = [], 0.0, 0
-    while total < target - 1e-6 and len(slots) < 2000:
-        d = detail[i] if i < len(detail) else {"level": 1, "bar": False}
-        level = int(d.get("level", 1))
-        bar = bool(d.get("bar"))
-
-        if bar and i > 0:
-            beats = min(8, base * 2)
-        elif level >= 2:
-            beats = base
-        elif level == 0:
-            beats = max(1, base // 2)
-        else:
-            beats = base
-
-        length = max(0.4, min(8.0, beats * step))
-        if total + length > target:
-            length = max(0.4, target - total)
-        slots.append({"len": round(length, 3), "level": level,
-                      "bar": bar, "beats": beats})
-        total += length
-        i += 1
-
+    beats = [float(d.get("t", i * step)) for i, d in enumerate(detail)]
+    while not beats or beats[-1] < target:
+        beats.append(beats[-1] + step if beats else 0.0)
+    last_frame = round(target * fps)
+    slots = []
+    start = 0
+    i = 0
+    while start < last_frame:
+        d = detail[i] if i < len(detail) else {}
+        window = detail[i:i + 4]
+        strong = sum(b.get("level") == 2 for b in window)
+        weak = sum(b.get("level") == 0 for b in window)
+        energy = 2 if strong >= 2 else (0 if weak >= 2 else 1)
+        count = base
+        if not per_beats:
+            if energy == 2 and d.get("level") == 2:
+                count = 1
+            elif energy == 0 or not slots or start > last_frame * 0.88:
+                count = 3
+        j = min(len(beats) - 1, i + count)
+        end = min(last_frame, round(beats[j] * fps))
+        if last_frame - end < 0.38 * fps or end <= start:
+            end = last_frame
+        slots.append({"len": (end - start) / fps, "level": d.get("level", 1),
+                      "bar": bool(d.get("bar")), "beats": j - i, "energy": energy,
+                      "at": start / fps})
+        start, i = end, j
     return slots
 
 
@@ -414,54 +454,17 @@ def _overlap(a1, a2, b1, b2):
 
 # ---------------- 排镜 ----------------
 
-def _arrange_sequential(cands, slots):
-    """保持素材原顺序：从头往后挑，不回头
-
-    素材用尽（走到末尾）才允许回头复用，避免成片短一截。
-    """
-    pool = sorted(cands, key=lambda c: (c["start"], c["shot"]))
-    picks, used = [], []
-    cursor = 0
-
-    for slot in slots:
-        need = float(slot["len"])
-        chosen = None
-
-        for relax in (0, 1):
-            i = 0 if relax else cursor
-            while i < len(pool):
-                c = pool[i]
-                span = min(need, c["shot_end"] - c["start"])
-                if span <= 0.30:
-                    i += 1
-                    continue
-                if relax == 0 and any(
-                        _overlap(c["start"], c["start"] + span, s, e) for s, e in used):
-                    i += 1
-                    continue
-                chosen = (i, c, span)
+def _available(candidates, used, need, cursor):
+    """Slide a sampled window forward within its own shot to avoid used footage."""
+    for candidate in candidates:
+        start = max(cursor, candidate["start"])
+        for left, right in used.get(candidate["shot"], ()):
+            if start + need <= left + 1e-6:
                 break
-            if chosen:
-                break
-
-        if not chosen:
-            break
-
-        i, c, span = chosen
-        cursor = max(cursor, i + 1)
-        picks.append({
-            "shot": c["shot"],
-            "start": round(c["start"], 3),
-            "shot_end": round(c["shot_end"], 3),
-            "len": round(span, 3),
-            "level": int(slot["level"]),
-            "bar": bool(slot["bar"]),
-            "score": c["score"],
-            "tag": c["tag"],
-        })
-        used.append((c["start"], c["start"] + span))
-
-    return picks
+            if start < right:
+                start = right
+        if start + need <= candidate["shot_end"] + 1e-6:
+            yield dict(candidate, start=start)
 
 
 # ---------------- 镜头语言：故事曲线 ----------------
@@ -615,6 +618,35 @@ def _polish(picks, slots, rounds=6):
     return cur
 
 
+def _continuity(picks, candidate, slot, duration, progress):
+    """结合原片先后关系、动作和近期机位，评估一次切换。"""
+    position = candidate["start"] / duration
+    value = -1.65 * abs(position - progress)
+    # 给后续动作和人物反应留出空间，避免提前用掉结尾又折回。
+    value -= 4.0 * max(0, position - progress - 0.045)
+    if not picks:
+        return value
+    prev = picks[-1]
+    gap = candidate["start"] - (prev["start"] + prev["len"])
+    strong = slot["level"] == 2 or slot["bar"]
+    value -= min(1.0, abs(gap) / duration * (1.3 if strong else 2.2))
+    if gap < -0.05:
+        value -= 0.55 if strong else 0.68
+    elif gap <= 1.5:
+        value += 0.12
+        if prev["tag"] == "motion" and candidate["tag"] == "motion":
+            value += 0.13
+        if prev.get("face") and candidate.get("face"):
+            value += 0.10
+    key = candidate.get("composition")
+    if key is not None:
+        for distance, other in enumerate(reversed(picks[-6:]), 1):
+            if other.get("composition") == key:
+                value -= 0.85 / distance
+                break
+    return value
+
+
 def arrange(cands, slots, mode="free", duration=0.0):
     """按槽位挑镜头
 
@@ -624,8 +656,7 @@ def arrange(cands, slots, mode="free", duration=0.0):
     if not cands or not slots:
         return []
 
-    if str(mode) == "sequence":
-        return _arrange_sequential(cands, slots)
+    sequential = mode == "sequence"
 
     story = plan_story(slots)
     assigned = _assign_sizes(cands, story)
@@ -634,36 +665,33 @@ def arrange(cands, slots, mode="free", duration=0.0):
     # 全片几乎没有人脸（风景、产品、美食）时，「越剪越近」这条曲线不成立，
     # 硬套只会让画面忽远忽近；这时把曲线权重压低，主要靠接缝是否顺
     face_ratio = sum(1 for c in cands if c.get("face")) / max(1, len(cands))
-    curve_w = 0.55 if face_ratio >= 0.15 else 0.22
+    curve_w = 1.25 if face_ratio >= 0.15 else 0.22
 
-    picks, used, recent = [], [], []
+    picks, used, recent = [], {}, []
+    cursor = 0.0
     last_tag = None
 
+    timeline = sum(slot["len"] for slot in slots)
     for idx, slot in enumerate(slots):
         need = float(slot["len"])
         want = SIZE_CENTER.get(assigned[idx] if idx < len(assigned) else "medium", 0.52)
-        energy = story[idx]["energy"]
-        best, best_val = None, -1e9
-
-        for c in pool:
-            span = min(need, c["shot_end"] - c["start"])
-            if span <= 0.30:
+        energy = slot.get("energy", story[idx]["energy"])
+        best, best_val = None, -math.inf
+        for c in _available(pool, used, need, cursor):
+            if sequential:
+                if best is None or c["start"] < best["start"]:
+                    best = c
                 continue
-
-            conflict = any(_overlap(c["start"], c["start"] + span, s, e)
-                           for s, e in used)
-            reused = any(abs(c["start"] - s) < 0.05 for s, _ in used)
-
             val = float(c["score"])
-            if reused:
-                # 同一个入点反复出现，观感上就是「这段刚才看过」
-                val -= 0.70
+            if c["shot"] in used:
+                val -= 0.35
+            if duration:
+                progress = slot.get("at", idx * timeline / len(slots)) / timeline
+                val += _continuity(picks, c, slot, duration, progress)
             if picks and c["shot"] == picks[-1]["shot"]:
                 val -= 0.60
             if c["shot"] in recent[-3:]:
                 val -= 0.30
-            if conflict:
-                val -= 0.45
             if last_tag and c["tag"] == last_tag:
                 val -= 0.08
 
@@ -679,32 +707,33 @@ def arrange(cands, slots, mode="free", duration=0.0):
             if picks:
                 val -= _seam_cost(picks[-1], c, slot)
 
-            if span < need * 0.75:
-                # 镜头尾部放不下整格，会把成片越排越短，优先挑放得下的
-                val -= 0.28
-
             if val > best_val:
                 best_val, best = val, c
 
         if best is None:
-            continue
-
-        span = min(need, best["shot_end"] - best["start"])
-        if span <= 0.30:
-            continue
-        p = dict(best)
-        p.update({"start": round(best["start"], 3),
-                  "shot_end": round(best["shot_end"], 3),
-                  "len": round(span, 3),
-                  "level": int(slot["level"]),
-                  "bar": bool(slot["bar"]),
-                  "score": best["score"]})
-        picks.append(p)
-        used.append((best["start"], best["start"] + span))
+            break
+        if slot.get("can_split") and duration and not sequential:
+            outside_section = abs(best["start"] / duration - slot["at"] / timeline) > 0.16
+            skips_action = False
+            if picks:
+                previous_end = picks[-1]["start"] + picks[-1]["len"]
+                gap = best["start"] - previous_end
+                if gap > max(3, min(6, duration * 0.10)):
+                    skips_action = any(previous_end <= c["start"] < best["start"]
+                                       and c["tag"] == "motion" for c in pool)
+            if outside_section or skips_action:
+                break
+        start = best["start"]
+        picks.append(dict(best, len=need, level=slot["level"], bar=slot["bar"]))
+        intervals = used.setdefault(best["shot"], [])
+        intervals.append((start, start + need))
+        intervals.sort()
+        if sequential:
+            cursor = start + need
         recent.append(best["shot"])
         last_tag = best["tag"]
 
-    return _polish(picks, slots)
+    return picks
 
 
 # ---------------- 接缝转场 ----------------
@@ -773,6 +802,11 @@ def plan_seams(video_path, duration, picks):
     for i in range(len(picks) - 1):
         a, b = picks[i], picks[i + 1]
 
+        boundary = b["bar"] or b["level"] == 2
+        if not boundary or any(kind != "hard" for kind in recent[-4:]):
+            seams.append({"type": "hard", "duration": 0.0, "reason": "拍点直切"})
+            recent.append("hard")
+            continue
         if a["shot"] == b["shot"]:
             seams.append({"type": "hard", "duration": 0.0, "reason": "同一镜头内复用"})
             recent.append("hard")
@@ -792,7 +826,7 @@ def plan_seams(video_path, duration, picks):
 
         gap = abs(float(b.get("scale", 0.5)) - float(a.get("scale", 0.5)))
         kind, why = _pick_type(info, dur, recent, gap=gap)
-        if kind == "hard":
+        if kind == "hard" or not why:
             seams.append({"type": "hard", "duration": 0.0, "reason": why or "硬切"})
             recent.append("hard")
             continue
@@ -847,7 +881,7 @@ def _story_text(picks):
     if len(out) <= 1:
         # 全片一个景别：不是排坏了，是素材里确实只有这一种
         only = out[0][:2] if out else "中景"
-        return f"{only}为主（素材里没有别的景别可推）"
+        return f"{only}为主"
     return " → ".join(out)
 
 
@@ -866,7 +900,6 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
 
     target = float(intent.get("target") or 0) or min(float(duration), 60.0)
     target = max(1.0, min(target, float(duration)))
-    per = int(intent.get("shot_beats") or 2)
 
     info = beats_info or {}
     bpm = float(info.get("bpm") or 0) or 120.0
@@ -876,7 +909,12 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
         detail = [{"t": round(i * step, 3), "level": 1, "bar": (i % 8 == 0)}
                   for i in range(int(duration / max(0.1, step)) + 2)]
 
-    slots = make_slots(detail, bpm, target, per)
+    fps = float(analysis.get("fps") or 25)
+    if abs(fps - round(fps)) < 0.05:
+        fps = round(fps)
+    slots = make_slots(detail, bpm, target, intent.get("shot_beats"), fps)
+    for slot in slots:
+        slot["can_split"] = not intent.get("shot_beats") and slot["len"] >= 0.75
     if not slots:
         return None
 
@@ -884,20 +922,61 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
     if not cands:
         return None
 
-    picks = arrange(cands, slots, mode=mode, duration=duration)
+    # If a long slot cannot fit, subdivide it on a beat and retry the remaining plan.
+    while True:
+        picks = arrange(cands, slots, mode=mode, duration=duration)
+        if len(picks) == len(slots):
+            break
+        index = len(picks)
+        slot = slots[index]
+        start, end = slot["at"], slot["at"] + slot["len"]
+        inside = [b for b in detail if start + 0.30 <= b["t"] <= end - 0.30]
+        if not inside:
+            if slot.get("can_split"):
+                slot["can_split"] = False
+                continue
+            break
+        beat = min(inside, key=lambda b: abs(b["t"] - (start + end) / 2))
+        split = round(beat["t"] * fps) / fps
+        slots[index:index + 1] = [
+            dict(slot, len=split - start, can_split=False),
+            dict(slot, at=split, len=end - split, level=beat["level"], bar=beat["bar"], can_split=False),
+        ]
     if not picks:
         return None
 
-    seams = plan_seams(video_path, duration, picks)
+    trans = intent.get("transition")
+    if intent.get("speed_zones"):
+        trans = {"on": False}
+    if trans and (not trans.get("on") or trans.get("type") != "auto"):
+        kind = trans.get("type") if trans.get("on") else "hard"
+        if kind in (None, "none"):
+            kind = "hard"
+        seams = [{"type": kind, "duration": trans.get("duration") or 0.5, "reason": "指定转场"}
+                 for _ in picks[1:]]
+    else:
+        seams = plan_seams(video_path, duration, picks)
 
-    # 每段多切「下一处转场的时长」：xfade 叠完，总长正好等于槽位之和
     keep = []
-    for i, p in enumerate(picks):
-        extra = float(seams[i]["duration"]) if i < len(seams) else 0.0
-        end = min(p["start"] + p["len"] + extra, p["shot_end"], float(duration))
-        if end - p["start"] < 0.30:
-            continue
-        keep.append([round(p["start"], 3), round(end, 3)])
+    for i, pick in enumerate(picks):
+        start = pick["start"]
+        end = start + pick["len"]
+        if i < len(seams):
+            seam = seams[i]
+            # Only spend unused tail frames. Never take frames from the next selection.
+            limit = min((p["start"] for p in picks if p["start"] >= end - 1e-6),
+                        default=duration)
+            spare = min(pick["shot_end"], limit) - end
+            overlap = min(spare, seam["duration"], 0.4 * min(pick["len"], picks[i+1]["len"]))
+            frames = math.floor(overlap * fps + 1e-6)
+            if seam["type"] == "hard" or frames < 3:
+                if seam["type"] != "hard":
+                    seam.update(type="hard", reason="没有足够的过渡余量")
+                seam["duration"] = 0.0
+            else:
+                seam["duration"] = frames / fps
+                end += seam["duration"]
+        keep.append([round(start, 6), round(end, 6)])
 
     if not keep:
         return None
@@ -906,6 +985,7 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
     kinds = [s["type"] for s in seams if s["type"] != "hard"]
     seams_cost = [_seam_cost(picks[i - 1], picks[i]) for i in range(1, len(picks))]
     meta = {
+        "fps": fps,
         "mode": "sequence" if str(mode) == "sequence" else "free",
         "bpm": round(bpm, 1),
         "slots": len(picks),

@@ -260,6 +260,12 @@ TRANSITIONS = {
     "smoothup": "smoothup",
     "hblur": "hblur",
     "diagtl": "diagtl",
+    "circleopen": "circleopen",
+    "fadeblack": "fadeblack",
+    "smoothleft": "smoothleft",
+    "wipeleft": "wipeleft",
+    "pixelize": "pixelize",
+    "slideleft": "slideleft",
 }
 TRANSITION_LABEL = {
     "fade": "叠化", "dissolve": "溶解", "black": "黑场过渡", "white": "白场过渡",
@@ -277,7 +283,7 @@ def _xff(exe, args, what, cancel_flag=None, cwd=None):
     if cancel_flag and cancel_flag():
         raise RenderCancelled()
     if r.returncode != 0:
-        err = (r.stderr or b"").decode("utf-8", "ignore").strip()[-500:]
+        err = (r.stderr or b"").decode("utf-8", "ignore").strip()[:1000]
         raise RuntimeError(f"{what}失败：{err}")
     return r
 
@@ -523,7 +529,10 @@ def _concat_plain(exe, parts, out, has_audio, crf=18, preset="medium",
                                 size[0], size[1])
             if got:
                 chain = got
-        if lengths and i < len(lengths) and lengths[i] > 0.02:
+        if not has_audio and fps and lengths:
+            frames = max(1, round(lengths[i] * fps))
+            chain += f",tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=PTS-STARTPTS"
+        elif lengths and i < len(lengths) and lengths[i] > 0.02:
             d = float(lengths[i])
             chain += (f",tpad=stop_mode=clone:stop_duration=0.5"
                       f",trim=duration={d:.4f},setpts=PTS-STARTPTS")
@@ -723,17 +732,23 @@ def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="me
         for i in range(m):
             fc.append(f"[{i}:a]{afmt}[af{i}]")
 
-    prev = "[0:v]"
+    if not has_audio and fps:
+        for index in range(m):
+            fc.append(f"[{index}:v]setpts=PTS-STARTPTS,fps={fps:g}[grid{index}]")
+        real_lens = group_lens
+        total = sum(group_lens) - sum(durs)
+    prev = "[grid0]" if not has_audio and fps else "[0:v]"
     cur_end = real_lens[0]
     for i in range(1, m):
         d = durs[i - 1]
         # 余量只留 1ms：留多了每个转场都少叠一点，字幕会跟着一路偏
-        offset = max(0.0, cur_end - d - 0.001)
+        offset = max(0.0, cur_end - d - (0 if not has_audio and fps else 0.001))
         kind = seams[groups[i][0] - 1].get("type") or "fade"
         trans = TRANSITIONS.get(kind, "fade")
         last = i == m - 1
         lbl = "[vout]" if last else f"[vx{i}]"
-        fc.append(f"{prev}[{i}:v]xfade=transition={trans}:duration={d:.3f}:"
+        next_video = f"[grid{i}]" if not has_audio and fps else f"[{i}:v]"
+        fc.append(f"{prev}{next_video}xfade=transition={trans}:duration={d:.3f}:"
                   f"offset={offset:.3f}{lbl}")
         cur_end = offset + real_lens[i]
         prev = lbl
@@ -750,6 +765,11 @@ def _concat_mixed(exe, parts, lengths, seams, out, has_audio, crf=18, preset="me
 
     # 首尾淡入淡出（只做画面）
     final_v = prev
+    if not has_audio and fps:
+        # xfade 可能在文件尾少输出一帧，按拍点时间线收尾。
+        target_frames = round(total * fps)
+        fc.append(f"{prev}tpad=stop_mode=clone:stop=2,trim=end_frame={target_frames}[vexact]")
+        final_v = "[vexact]"
     vf = _fade_filter(fade_in, fade_out, total)
     if vf:
         fc.append(f"{final_v}{vf}[vfin]")
@@ -798,6 +818,8 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
     info = audio_fx.probe(video_path)
     src_audio = bool(info["has_audio"])
     fps = info["fps"] or 25.0
+    if audio_mode == "full" and (transition or {}).get("grid_fps"):
+        fps = transition["grid_fps"]
     # 卡点那种「整条音轨铺」的模式跟变速冲突，变速时退回每段自带音频
     any_speed = any(abs(s["speed"] - 1.0) > 1e-6 for s in segs)
     keep_seg_audio = src_audio and (audio_mode != "full" or any_speed)

@@ -1534,6 +1534,7 @@ def _beat_plan_arranged(analysis, intent, video_path, dur, info, arranged, progr
             "shot_len": meta.get("avg_slot") or 0,
             "shots_used": len(keep),
             "mode": meta.get("mode") or "free",
+            "fps": meta.get("fps"),
             "slots": meta.get("slots"),
             "avg_score": meta.get("avg_score"),
             "transitions": meta.get("transition_count"),
@@ -1548,8 +1549,8 @@ def _beat_plan_arranged(analysis, intent, video_path, dur, info, arranged, progr
     }
     plan = _build(dur, cuts, decisions, "tight", STYLES["beat"]["label"], intent,
                   extra=extra, audio_mode="full")
-    # 播放顺序 ≠ 时间顺序：渲染器按这个顺序切片拼接，别排序
-    plan["keep_ranges"] = [[round(s, 2), round(e, 2)] for s, e in keep]
+    # 保留帧边界精度以及播放顺序
+    plan["keep_ranges"] = [[s, e] for s, e in keep]
     plan["after"] = total
     plan["saved"] = round(max(0.0, dur - total), 2)
     tips = [t for t in (plan.get("warning"), short) if t]
@@ -1840,15 +1841,12 @@ def _attach_montage_seams(plan):
         return plan
 
     tr = plan.get("transition")
-    if tr is None:
-        plan["transition"] = {"on": True, "type": "auto", "duration": 0.0,
-                              "seams": seams}
-    elif isinstance(tr, dict):
-        kind = str(tr.get("type") or "auto")
-        if tr.get("on") and kind in ("", "auto"):
-            merged = dict(tr)
-            merged["seams"] = seams
-            plan["transition"] = merged
+    if plan.get("speed_zones"):
+        return plan
+    plan["transition"] = {"on": True, "type": "auto", "duration": 0.0,
+                          "seams": seams, "grid_fps": plan["beat"].get("fps"),
+                          "fade_in": (tr or {}).get("fade_in", 0),
+                          "fade_out": (tr or {}).get("fade_out", 0)}
 
     # _apply_effects 只按「有没有转场」算时长，不知道每处叠了多少，这里重算
     total = 0.0
@@ -1936,7 +1934,7 @@ def describe(intent, plan=None):
         elif per:
             bits.append(f"每 {per} 拍换一个镜头")
         else:
-            bits.append("每 2 拍换一个镜头")
+            bits.append("按拍点和音乐强弱调整镜头长度")
         # 排镜是按景别曲线走的，把走向说出来，用户才知道这不是随机拼的
         story = ((plan or {}).get("beat") or {}).get("story")
         if story:

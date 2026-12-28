@@ -147,6 +147,52 @@ def mean_scale(picks):
 # ---------------- 用例 ----------------
 
 def main():
+    import numpy as np
+
+    templates = []
+    detector = montage._cascade()
+    check("本地人脸检测器可加载", detector is not None)
+    image = np.zeros((90, 160, 3), np.uint8)
+    image[:, :80] = 120
+    original = montage._composition(image, templates)
+    check("小幅曝光变化仍认作同一构图", montage._composition(image + 15, templates) == original)
+    check("左右主体反转区分机位", montage._composition(image[:, ::-1], templates) != original)
+    prev = dict(start=10, len=1, tag="motion", composition=1)
+    following = dict(start=11, tag="motion", composition=2)
+    slot = {"level": 1, "bar": False}
+    score = montage._continuity([prev], following, slot, 50, 0.22)
+    check("动作延续优于倒放顺序", score > montage._continuity(
+        [prev], dict(following, start=9), slot, 50, 0.22))
+    check("短时间内减少重复构图", score > montage._continuity(
+        [prev], dict(following, composition=1), slot, 50, 0.22))
+    # 长镜头只能落在动作之后，拆为两个节拍才能留下中间的动作。
+    shots = [dict(shot=i, start=start, shot_end=end, score=0.8, tag=tag)
+             for i, (start, end, tag) in enumerate([
+                 (0, 1, "mid"), (4, 4.6, "motion"), (8, 9, "mid")])]
+    flexible = [dict(at=i, len=1, level=1, bar=False, can_split=True) for i in range(2)]
+    check("跨过短动作时请求拆拍", len(montage.arrange(shots, flexible, duration=16)) == 1)
+    flexible[1]["can_split"] = False
+    check("保留用户指定的拍数", len(montage.arrange(shots, flexible, duration=16)) == 2)
+    beats = [{"t": 0.348 + i * 0.418, "bar": i % 4 == 0, "level": i % 3}
+             for i in range(100)]
+    fixture = {"fps": 23.976, "scenes": [{"start": k * 2.5} for k in range(1, 20)]}
+    for mode in ("sequence", "free"):
+        result = montage.build(fixture, {"target": 20, "transition": {"on": True, "type": "fade"}},
+                               None, 50, {"bpm": 143.6, "detail": beats}, mode)
+        windows = result["keep"]
+        ordered = sorted(windows)
+        check(mode + " 转场余量也不能重复取帧",
+              all(a[1] <= b[0] + 1e-6 for a, b in zip(ordered, ordered[1:])))
+        if mode == "sequence":
+            check("顺剪不回头", ordered == windows)
+        cursor = 0
+        errors = []
+        for (start, end), seam in zip(windows, result["seams"]):
+            cursor += end - start - seam["duration"]
+            errors.append(min(abs(cursor - beat["t"]) for beat in beats))
+        cursor += windows[-1][1] - windows[-1][0]
+        check(mode + " 成片达到20秒", abs(cursor - 20) < 0.001, cursor)
+        check(mode + " 每个接缝都在拍点半帧内", max(errors) < 0.021, max(errors))
     cands = make_cands()
     slots = make_slots()
 
