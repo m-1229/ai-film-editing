@@ -7,7 +7,7 @@ const state = {
   path: null,
   info: null,
   analysis: null,
-  plan: null,        // AI 粗剪的决策结果
+  plan: null,        // 一键粗剪的决策结果
   suggestions: [],
   job: null,
   output: null,
@@ -22,11 +22,11 @@ const state = {
 };
 
 // 记住按钮原始文案（含图标），任务结束后要还原
-const LABEL_ANALYZE = "仅分析";
+const LABEL_ANALYZE = "分析素材";
 let LABEL_RENDER = "";
 let LABEL_AUTO = "";
 let LABEL_KIT = "";
-const LABEL_CHAT = "按需求剪";
+const LABEL_CHAT = "执行指令";
 
 /* ---------------- 基础工具 ---------------- */
 function pad(n) { return String(Math.floor(n)).padStart(2, "0"); }
@@ -503,7 +503,7 @@ function removeItem(id) {
   setStatus(`已删除「${TYPE_TEXT[item.type] || ""} ${fmtPrecise(item.start)} → ${fmtPrecise(item.end)}」`, "");
 }
 
-/* ---------------- AI 粗剪 ---------------- */
+/* ---------------- 一键粗剪 ---------------- */
 async function autocut() {
   if (state.busy || !state.path) return;
   if (profileOn()) {
@@ -533,7 +533,7 @@ async function autocut() {
   if (!r.ok) {
     finishJob();
     setStatus("启动失败", "err");
-    toast(r.error || "AI 粗剪启动失败", "error");
+    toast(r.error || "一键粗剪启动失败", "error");
     return;
   }
   state.job = { id: r.job, kind: "autocut" };
@@ -756,9 +756,7 @@ function onAutocutDone(result) {
   refreshAfterEdit();
 
   // 切到概览页看结果
-  $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "overview"));
-  $("#tab-overview").classList.remove("hidden");
-  $("#tab-suggest").classList.add("hidden");
+  $('[data-tab="overview"]').click();
 
   // 后端顺手转出了字幕：存进面板，下次出片/精调包直接复用，别再听一遍
   if (result.cues && result.cues.length && state.fx) {
@@ -784,7 +782,7 @@ function onAutocutDone(result) {
     }
   } else {
     setStatus(
-      `AI 粗剪完成（${plan.strength_label || ""}）：剪掉 ${Number(result.removed).toFixed(1)}s，` +
+      `一键粗剪完成（${plan.strength_label || ""}）：剪掉 ${Number(result.removed).toFixed(1)}s，` +
       `保留 ${fmt(result.kept)}${subTag}`,
       "done"
     );
@@ -1052,9 +1050,7 @@ function onRenderDone(result) {
   showOutput(result);
   setStatus(`成片已生成：${result.name}`, "done");
   toast("成片已生成，可在右侧打开");
-  $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "overview"));
-  $("#tab-overview").classList.remove("hidden");
-  $("#tab-suggest").classList.add("hidden");
+  $('[data-tab="overview"]').click();
 }
 
 /* ---------------- 对话：按需求剪 ---------------- */
@@ -1304,7 +1300,7 @@ function onDirectDone(result) {
     setStatus(`按需求剪完了：${result.name}`, "done");
     toast("成片已生成");
   } else {
-    setStatus("方案排好了，确认时间轴后点「按时间轴出片」", "done");
+    setStatus("方案排好了，确认时间轴后点「导出时间轴视频」", "done");
   }
   if (plan.warning) toast(plan.warning);
 }
@@ -1678,7 +1674,7 @@ function setProfile(on) {
   if (on) {
     if (profileOn()) return;
     if (!state.fx) {
-      toast("效果面板还没准备好，稍等一下再点「口播」", "error");
+      toast("工具箱还没准备好，稍等一下再点「口播预设」", "error");
       return;
     }
 
@@ -1707,7 +1703,7 @@ function setProfile(on) {
 
     fxSync();
     if (btn) btn.classList.add("active");
-    toast("口播模式：点「AI 粗剪」生成关键剪点预览");
+    toast("口播模式：点「一键粗剪」生成关键剪点预览");
     return;
   }
 
@@ -2406,27 +2402,42 @@ function bind() {
   $("#optDup").addEventListener("change", (e) => applyToggle("dup", e.target.checked));
   $("#optStatic").addEventListener("change", (e) => applyToggle("static", e.target.checked));
   $("#optBlank").addEventListener("change", (e) => applyToggle("blank", e.target.checked));
-  // 口头禅/重说：勾上只是「这次粗剪要剪」，得点 AI 粗剪才会真的转写
+  // 口头禅/重说：勾上只是「这次粗剪要剪」，得点 一键粗剪才会真的转写
   [["#optFiller", "filler", "口头禅"], ["#optRetake", "retake", "重说"]].forEach(([sel, type, name]) => {
     $(sel).addEventListener("change", (e) => {
       applyToggle(type, e.target.checked);
       if (e.target.checked && !(state.suggestions || []).some((s) => s.type === type)) {
-        toast(`要剪${name}了：点「AI 粗剪」会先听写一遍，第一次会慢一些`, "info");
+        toast(`要剪${name}了：点「一键粗剪」会先听写一遍，第一次会慢一些`, "info");
       }
     });
   });
 
-  $$(".tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      $$(".tab").forEach((t) => t.classList.remove("active"));
-      tab.classList.add("active");
-      const name = tab.dataset.tab;
-      ["chat", "fx", "overview", "suggest"].forEach((k) => {
-        const body = $("#tab-" + k);
-        if (body) body.classList.toggle("hidden", k !== name);
-      });
+  function showPanel(name, group = "all") {
+    $$(".tab").forEach(tab => {
+      const active = tab.dataset.tab === name;
+      tab.classList.toggle("active", active);
+      $("#tab-" + tab.dataset.tab).classList.toggle("hidden", !active);
     });
-  });
+    $$("[data-tool]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.tool === (name === "fx" ? group : name)));
+    });
+    if (name === "fx") {
+      $$("[data-filter]").forEach(btn => btn.setAttribute("aria-pressed", String(btn.dataset.filter === group)));
+      $$(".fx-sec").forEach(sec => {
+        sec.classList.toggle("hidden", group !== "all" && sec.dataset.group !== group);
+      });
+      $(".fx-wrap").scrollTop = 0;
+    }
+  }
+  $$(".tab").forEach(tab => tab.addEventListener("click", () => showPanel(tab.dataset.tab)));
+  $$("[data-filter]").forEach(btn => btn.addEventListener("click", () => showPanel("fx", btn.dataset.filter)));
+  $$("[data-tool]").forEach(btn => btn.addEventListener("click", () => {
+    const group = btn.dataset.tool;
+    showPanel(group === "chat" ? "chat" : "fx", group);
+    if (matchMedia("(max-width:900px), (max-height:550px)").matches) {
+      $(".panel").scrollIntoView({block:"start"});
+    }
+  }));
 
   // ---- 对话 ----
   $("#btnChatSend").addEventListener("click", () => {

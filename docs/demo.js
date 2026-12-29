@@ -415,18 +415,8 @@
     fix();
   }
 
-  // 打开就用示例素材填满界面，读者不用先猜要点哪里
-  function autoLoad() {
-    var btn = document.getElementById("btnPick");
-    if (!btn) return;
-    setTimeout(function () {
-      if (!btn.disabled) btn.click();
-    }, 600);
-  }
-
   function boot() {
     attachVideo();
-    autoLoad();
   }
 
   if (document.readyState === "loading") {

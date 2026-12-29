@@ -24,7 +24,7 @@ BANNER = """
     <!-- 在线演示提示：由 tools/sync_demo.py 生成，勿手改 -->
     <div class="demo-badge">
       <b>在线演示</b>
-      <span>静态预览，不会真正剪辑 · 完整功能请下载后运行 install.bat</span>
+      <span>使用示例素材体验操作，剪辑与导出为模拟结果</span>
       <a href="%s" target="_blank" rel="noopener">源码</a>
     </div>
 """ % REPO_URL
@@ -41,16 +41,14 @@ def main():
     if not (DEMO / "demo.js").exists():
         fail("找不到 demo/demo.js")
 
-    for name in ("app.js", "style.css", "icon.ico", "icon.png"):
+    for name in ("app.js", "style.css", "icon.ico", "icon.png", "dusk.svg"):
         if not (WEB / name).exists():
             fail("web/%s 不存在" % name)
 
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    OUT.mkdir(parents=True)
+    OUT.mkdir(parents=True, exist_ok=True)
 
     copied = 0
-    for name in ("app.js", "style.css", "icon.ico", "icon.png"):
+    for name in ("app.js", "style.css", "icon.ico", "icon.png", "dusk.svg"):
         shutil.copy2(WEB / name, OUT / name)
         copied += 1
 
@@ -60,7 +58,7 @@ def main():
 
     assets = DEMO / "assets"
     if assets.is_dir():
-        shutil.copytree(assets, OUT / "assets")
+        shutil.copytree(assets, OUT / "assets", dirs_exist_ok=True)
         copied += len(list((OUT / "assets").iterdir()))
 
     html = (WEB / "index.html").read_text("utf-8")
@@ -70,11 +68,14 @@ def main():
     if "/web/" in html:
         fail("index.html 里还有 /web/ 绝对路径没替换掉")
 
+    html = html.replace("导入视频", "载入示例视频").replace("选择视频", "载入示例")
+    html = html.replace("导入素材，告诉 AI 你想怎么剪。", "用示例视频体验剪辑流程。").replace("MP4 · MOV · AVI · MKV · WebM", "无需上传本地文件")
+
     # 2) 标题标注演示版，避免和本地应用混淆
-    old_title = "<title>AI 剪辑工具</title>"
+    old_title = "<title>视频工作台</title>"
     if old_title not in html:
         fail("index.html 的 <title> 结构变了，请检查")
-    html = html.replace(old_title, "<title>AI 剪辑工具 · 在线演示</title>", 1)
+    html = html.replace(old_title, "<title>视频工作台 · 在线演示</title>", 1)
 
     # 3) 先加载演示层，再加载 app.js，让 fetch 在任何请求发出前就被接管
     script_tag = '<script src="./app.js"></script>'
@@ -91,11 +92,11 @@ def main():
         "</head>", '  <link rel="stylesheet" href="./demo.css" />\n</head>', 1
     )
 
-    # 5) 顶栏中间加一条提示
+    # 5) 在顶栏上方显示演示说明
     header_tag = '<header class="topbar">'
     if header_tag not in html:
         fail("index.html 里找不到顶栏")
-    html = html.replace(header_tag, header_tag + BANNER, 1)
+    html = html.replace(header_tag, BANNER.lstrip() + "  " + header_tag, 1)
 
     (OUT / "index.html").write_text(html, encoding="utf-8", newline="\n")
 
