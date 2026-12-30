@@ -187,6 +187,23 @@ def _beat_levels(env, fps, beats):
     return out
 
 
+def _dynamics(y, sr, detail):
+    """Relative loudness, treble activity and attack over each beat."""
+    rows = []
+    for i, beat in enumerate(detail):
+        end = detail[i + 1]["t"] if i + 1 < len(detail) else len(y) / sr
+        x = y[int(sr * beat["t"]):int(sr * end)]
+        power = float(np.mean(x*x)) if x.size else 0
+        high = float(np.mean(np.diff(x)**2)) if x.size > 1 else 0
+        rows.append([power, high, beat["energy"]])
+    levels = np.log1p(np.asarray(rows) * 1e6)
+    low, high = np.percentile(levels, [10, 90], axis=0)
+    scaled = np.clip(.5 + (levels - (high + low)/2) / np.maximum(high-low, 1), 0, 1)
+    drive = scaled @ [.5, .25, .25]
+    for i, beat in enumerate(detail):
+        beat["drive"] = round(float(drive[i]), 3)
+
+
 def detect_beats(video_path, duration=0.0):
     """返回 {ok, bpm, beats[], detail[], reason}
 
@@ -221,8 +238,9 @@ def detect_beats(video_path, duration=0.0):
             result["reason"] = "节拍点太少，判断不出节奏"
             return result
 
-        result.update(ok=True, bpm=round(bpm, 1), beats=beats,
-                      detail=_beat_levels(env, fps, beats), reason="")
+        detail = _beat_levels(env, fps, beats)
+        _dynamics(y, sr, detail)
+        result.update(ok=True, bpm=round(bpm, 1), beats=beats, detail=detail, reason="")
         return result
     except Exception as e:
         result["reason"] = str(e)

@@ -1227,7 +1227,7 @@ function onDirectDone(result) {
     return;
   }
   if (result.review_id && result.no_render) {
-    showTalkingReview(result);
+    showEditReview(result);
     return;
   }
   state.reviewId = result.review_id || null;
@@ -1293,7 +1293,8 @@ function onDirectDone(result) {
   }
 
   dropTyping();
-  pushMsg("ai", result.reply || "方案排好了。", { chips, actions });
+  const response = pushMsg("ai", result.reply || "方案排好了。", { chips, actions });
+  appendDirectorNotes(response.querySelector(".bubble"), plan.beat);
 
   if (result.output) {
     showOutput({ ...result, kept: plan.after, removed: plan.saved });
@@ -1324,7 +1325,7 @@ async function reviewAction(reviewId, action, details = {}) {
     dropTyping();
     finishJob();
     setProgress(null);
-    setStatus("口播方案待确认", "done");
+    setStatus("剪辑方案待确认", "done");
     pushMsg("ai", response.error || "没能执行这次操作，请重试。");
     return;
   }
@@ -1333,7 +1334,46 @@ async function reviewAction(reviewId, action, details = {}) {
   pollJob();
 }
 
-function showTalkingReview(result) {
+function appendDirectorNotes(bubble, beat) {
+  const director = beat?.director;
+  if (!director?.model) return;
+  const details = document.createElement("details");
+  details.className = "review-point";
+  const title = document.createElement("summary");
+  title.textContent = "查看导演分镜与复看记录";
+  details.append(title);
+  const line = text => {
+    const p = document.createElement("p");
+    p.textContent = text;
+    details.append(p);
+  };
+  line(director.model + " · " + director.story);
+  line(director.arc);
+  const labels = { hard:"直切", fade:"叠化", dissolve:"溶解", hblur:"运动模糊", fadeblack:"淡黑", smoothleft:"左移" };
+  const moves = { zoom_in:"缓推", zoom_out:"拉远", drift:"平移", punch:"缩放冲击" };
+  for (const [i, shot] of director.shots.entries()) {
+    const cut = i ? (labels[shot.applied] || shot.applied) : "开场";
+    const techniques = [cut, shot.technique !== "顺切" && shot.technique, moves[shot.motion]].filter(Boolean);
+    line(`#${i+1} · ${fmtPrecise(shot.at)} · ${techniques.join(" · ")}　${shot.why}`);
+    if (shot.requested && shot.requested !== shot.technique) line(`缺少${shot.requested}依据，改用顺切`);
+    const link = shot.dependency;
+    if (link) line(`前因候选 #${link.shot} · ${link.basis}（${link.supported ? "时序与人物或事件吻合" : "证据不足"}）`);
+    if (shot.constraint) line("执行调整 · " + shot.constraint);
+  }
+  for (const [name, pass] of [["首剪",beat.review?.first],["二剪",beat.review?.second]]) {
+    for (const finding of pass?.director || []) line(name + " · " + finding.note);
+  }
+  const review = beat.review;
+  if (review?.repairs?.length) {
+    line(review.accepted ? "采用二剪" : "保留首剪，以下为试改记录");
+    for (const fix of review.repairs) {
+      line(`#${fix.index+1} · ${fix.reason} · ${fix.status} ${fix.note || ""}`);
+    }
+  }
+  bubble.append(details);
+}
+
+function showEditReview(result) {
   state.reviewId = result.review_id;
   syncReviewActions();
   dropTyping();
@@ -1349,7 +1389,48 @@ function showTalkingReview(result) {
     control.addEventListener("click", onClick);
     return control;
   };
-  for (const point of result.points || []) {
+  if (result.review_kind === "montage") {
+    appendDirectorNotes(bubble, result.plan?.beat);
+    const list = document.createElement("div");
+    list.className = "shot-list";
+    const jump = document.createElement("select");
+    jump.className = "fx-select";
+    jump.setAttribute("aria-label", "跳转到镜头");
+    for (const point of result.points) {
+      jump.add(new Option(`#${point.id} · ${point.label} · ${fmtPrecise(point.start)}${point.locked ? " · 已锁定" : ""}`, point.id));
+      const card = document.createElement("div");
+      card.className = "review-point shot-card";
+      const title = document.createElement("strong");
+      title.textContent = `#${point.id} · ${point.label}  ${fmtPrecise(point.start)}`;
+      card.append(title);
+      if (point.image) {
+        const image = document.createElement("img");
+        image.loading = "lazy";
+        image.src = "data:image/jpeg;base64," + point.image;
+        image.alt = `第 ${point.id} 个镜头`;
+        card.append(image);
+      }
+      const info = document.createElement("p");
+      info.textContent = `原片 ${fmtPrecise(point.source)} · ${(point.end-point.start).toFixed(2)} 秒`;
+      const actions = document.createElement("div");
+      actions.className = "msg-actions";
+      const revise = text => reviewAction(result.review_id, "revise", { text });
+      actions.append(button("预览", () => reviewAction(result.review_id, "preview", {point:point.id})),
+        button(point.locked ? "解锁" : "锁定", () => revise((point.locked ? "解锁" : "锁定")+point.id)));
+      if (!point.locked) actions.append(button("换镜头", () => revise("换掉"+point.id)));
+      card.append(info, actions);
+      list.append(card);
+    }
+    bubble.append(jump, list);
+    const locate = () => {
+      const card = list.children[jump.selectedIndex];
+      if (card) list.scrollLeft = card.offsetLeft - list.children[0].offsetLeft;
+    };
+    jump.value = String(result.focus || 1);
+    jump.addEventListener("change", locate);
+    requestAnimationFrame(locate);
+  }
+  for (const point of result.review_kind === "montage" ? [] : result.points || []) {
     const card = document.createElement("div");
     card.className = "review-point";
     const title = document.createElement("strong");

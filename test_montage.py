@@ -148,6 +148,23 @@ def mean_scale(picks):
 
 def main():
     import numpy as np
+    from backend import semantic
+
+    candidates = [
+        dict(shot=0, start=2, score=0.7, tag="motion", face=False),
+        dict(shot=1, start=12, score=0.7, tag="static", face=True),
+        dict(shot=2, start=16, score=0.8, tag="motion", face=False),
+    ]
+    semantic.annotate(candidates, {
+        0: {"演奏": 0.28}, 1: {"枪战": 0.27, "对峙": 0.21}, 2: {"枪战": 0.28},
+    })
+    check("静态人物画面不误当作枪战高潮", candidates[1]["concept"] == "反应")
+    slots = [dict(at=i, len=1, level=2) for i in range(20)]
+    semantic.direct(candidates, slots, {}, 20)
+    check("动作镜头对齐高潮强拍", slots[15].get("anchor_shot") == 2)
+    semantic.direct(candidates, slots, {"raw": "最后突出演奏"}, 20)
+    check("指定演奏结尾后重排高潮", slots[17].get("anchor_shot") == 0
+          and sum("anchor_shot" in s for s in slots) == 1)
 
     templates = []
     detector = montage._cascade()

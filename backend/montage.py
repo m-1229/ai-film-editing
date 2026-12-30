@@ -18,6 +18,7 @@
 
 import math
 from pathlib import Path
+from backend import semantic, aesthetics, continuity, narrative, sequence_evidence
 
 # 每个镜头内部取候选的位置（避开首尾，头部常有淡入/抖动）
 RATIOS = (0.0, 0.15, 0.38, 0.60, 0.82)
@@ -354,6 +355,14 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
     out = []
     total = len(shots)
     templates = []
+    samples = {}
+    tracker = continuity.Tracker() if cap is not None else None
+    observations = {}
+    lines, dialogue_status = [], "无音轨"
+    if cap is not None and analysis.get("has_audio"):
+        if progress_cb:
+            progress_cb(58, "分析台词和行动线索…")
+        lines, dialogue_status = narrative.dialogue(video_path)
 
     for k, (a, b, idx) in enumerate(shots):
         if progress_cb and (k % 5 == 0 or k == total - 1):
@@ -373,34 +382,52 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
                 })
             continue
 
-        middle = _frame_at(cap, a + (b - a) * 0.5)
-        box = _face_box(cascade, middle)
-        composition = _composition(middle, templates) if middle is not None else None
-
-        frames = []
-        for r in RATIOS:
-            start = a + (b - a) * r
-            if start + 0.30 > b:
-                frames.append((start, None))
-                continue
-            frames.append((start, _frame_at(cap, start)))
-
+        count = max(5, min(32, math.ceil((b-a)*5)))
+        frames, repeated, trace = sequence_evidence.scan(cap, a, b, count, FEAT_W)
+        if not frames:
+            continue
+        fx = narrative.effects(frames)
+        evidence, boxes_by_time, previous = [], [], {}
+        risks = continuity.transitions(frames)
+        steps = min(len(frames)-1, max(4, math.ceil((b-a)*2)))
+        keys = sorted({round(i*(len(frames)-1)/max(1, steps)) for i in range(steps+1)})
+        observations[idx] = []
+        for i, (t, frame) in enumerate(frames):
+            detections = tracker.detect(frame, cascade)
+            people = tracker.update(frame, detections, t, idx)
+            boxes_by_time.append(detections)
+            if repeated[i]:
+                fx[i].add("疑似慢放")
+            if "疑似擦除转场" in fx[i]:
+                risks[i] = max(.8, risks[i])
+            evidence.append(dict(at=t, pairs=narrative.relations(tracker.positions, previous),
+                                 positions=tracker.positions, motion=None, effects=sorted(fx[i])))
+            previous = tracker.positions
+            key = min(keys, key=lambda k: abs(k-i))
+            evidence[-1]["sample"] = key
+            observations[idx].append((t, people, risks[i], (idx, key)))
+        track, events = semantic.motion_track(frames, boxes_by_time, evidence)
+        boxes, compositions = {}, {}
+        for i in keys:
+            t, frame = frames[i]
+            samples[idx, i] = frame
+            boxes[i] = _face_box(cascade, frame)
+            compositions[i] = _composition(frame, templates)
         for i, (start, f1) in enumerate(frames):
-            if f1 is None:
+            if start+.30 > b:
                 continue
-            # 用相邻候选帧估运动量：省一半取帧
-            nxt = frames[i + 1][1] if i + 1 < len(frames) else None
-            prv = frames[i - 1][1] if i > 0 else None
-            f2 = nxt if nxt is not None else prv
+            key = min(keys, key=lambda k: abs(k-i))
+            box, composition = boxes[key], compositions[key]
+            f2 = frames[i+1][1] if i+1 < len(frames) else None
             score, tag, feats = _score(f1, f2, box)
-            if nxt is None and prv is not None:
-                feats["dir"] *= -1
             if box is not None:
-                feats["cx"] = round(float(box[0] + box[2] / 2) / middle.shape[1], 3)
+                feats["cx"] = round(float(box[0] + box[2] / 2) / f1.shape[1], 3)
             out.append({
                 "shot": idx, "start": round(start, 3), "shot_end": round(b, 3),
                 "score": score, "tag": tag, "face": bool(box is not None),
-                "composition": composition,
+                "composition": composition, "sample": (idx, key),
+                "track": track, "events": events, "evidence": evidence, "trace": trace,
+                "lines": lines, "dialogue_status": dialogue_status,
                 **feats,
             })
 
@@ -409,12 +436,31 @@ def shot_pool(video_path, analysis, duration, progress_cb=None):
             cap.release()
         except Exception:
             pass
+    if samples:
+        try:
+            impressions = {}
+            scores = semantic.classify(samples, progress_cb, impressions)
+        except Exception as exc:
+            # ONNX Runtime 的 InvalidProtobuf 等加载错误不继承 RuntimeError。
+            import logging
+            logging.getLogger(__name__).warning("语义模型不可用，采用画面特征排镜：%s", exc)
+        else:
+            semantic.annotate(out, scores)
+        for idx, track in observations.items():
+            for i, (t, people, risk, key) in enumerate(track):
+                visual = impressions.get(key, {})
+                track[i] = (t, people, max(risk, max(0., visual.get("blend", 0))), visual)
+        for c in out:
+            c["observations"] = observations[c["shot"]]
+            for row, sample in zip(c["evidence"], c["observations"]):
+                row["interaction"] = sample[3].get("interaction")
+            continuity.window(c, .4)
     return out
 
 
 # ---------------- 槽位 ----------------
 
-def make_slots(detail, bpm, target, per_beats, fps=25.0):
+def make_slots(detail, bpm, target, per_beats, fps=25.0, style="综合"):
     """Anchor cuts to absolute beat times, rounding boundaries once to video frames."""
     step = 60 / max(30, float(bpm or 120))
     base = max(1, int(per_beats or 2))
@@ -437,6 +483,13 @@ def make_slots(detail, bpm, target, per_beats, fps=25.0):
                 count = 1
             elif energy == 0 or not slots or start > last_frame * 0.88:
                 count = 3
+            drive = d.get("drive", .5)
+            if style == "运动" and (drive > .6 or energy == 2):
+                count = 1
+            elif style == "旅行":
+                count = 2 if drive > .65 else 4
+            elif style == "剧情" and drive < .6:
+                count = max(count, 3)
         j = min(len(beats) - 1, i + count)
         end = min(last_frame, round(beats[j] * fps))
         if last_frame - end < 0.38 * fps or end <= start:
@@ -456,6 +509,11 @@ def _overlap(a1, a2, b1, b2):
 
 def _available(candidates, used, need, cursor):
     """Slide a sampled window forward within its own shot to avoid used footage."""
+    by_shot = {}
+    for candidate in candidates:
+        if "sample" in candidate:
+            by_shot.setdefault(candidate["shot"], []).append(candidate)
+    seen = set()
     for candidate in candidates:
         start = max(cursor, candidate["start"])
         for left, right in used.get(candidate["shot"], ()):
@@ -464,6 +522,12 @@ def _available(candidates, used, need, cursor):
             if start < right:
                 start = right
         if start + need <= candidate["shot_end"] + 1e-6:
+            if "sample" in candidate:
+                key = candidate["shot"], start
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidate = min(by_shot[key[0]], key=lambda c: abs(c["start"]-start))
             yield dict(candidate, start=start)
 
 
@@ -682,11 +746,20 @@ def arrange(cands, slots, mode="free", duration=0.0):
                 if best is None or c["start"] < best["start"]:
                     best = c
                 continue
-            val = float(c["score"])
+            val = float(c["score"]) + semantic.sync_score(c, slot)
+            if slot.get("strategy") == "剧情" and picks and c["start"] < picks[-1]["start"]:
+                val -= 1.25
+            if slot.get("strategy") == "旅行" and c.get("size") == "wide":
+                val += .3
+            if slot.get("strategy") == "运动" and c["tag"] == "motion":
+                val += .25
             if c["shot"] in used:
                 val -= 0.35
             if duration:
                 progress = slot.get("at", idx * timeline / len(slots)) / timeline
+                if "phase" in slot and c.get("concept"):
+                    progress = slot["position"]
+                    val += semantic.preference(c, slot, picks, duration)
                 val += _continuity(picks, c, slot, duration, progress)
             if picks and c["shot"] == picks[-1]["shot"]:
                 val -= 0.60
@@ -789,6 +862,35 @@ def _pick_type(info, dur, recent, gap=0.0):
     return first_free(TRANS_POOL), ""
 
 
+def transition(a, b, info, recent):
+    """Reserve visible transitions for motivated changes of place, scale or motion."""
+    gap = b["start"]-a["start"]-a["len"]
+    change = a.get("group") != b.get("group") or a["shot"] != b["shot"]
+    scale = abs(a.get("scale", .5)-b.get("scale", .5))
+    light = abs(info.get("dy", 0))
+    dist = info.get("dist", 0)
+    moving = a.get("tag") == b.get("tag") == "motion"
+    if max(a.get("exit", 0), b.get("entry", 0)) >= .45:
+        return "hard", "避开素材已有过渡", 0
+    if abs(gap) < .06 or min(a["len"], b["len"]) < .85:
+        return "hard", "保留连续动作", 0
+    if recent and recent[-1] != "hard":
+        return "hard", "避免连续特效", 0
+    last = next((x for x in reversed(recent) if x != "hard"), None)
+    if light > 42 or (change and dist > .55 and not moving):
+        return ("fadeblack" if last == "fade" else "fade"), "缓和空间明暗变化", .38
+    if b.get("role") == "收尾" and (change or dist > .18 or scale > .18):
+        return ("dissolve" if last == "fade" else "fade"), "放缓节奏进入尾声", .42
+    if moving and (change or scale > .25 or dist > .45):
+        if b.get("role") == "高潮":
+            return "hard", "让动作直接落在重拍", 0
+        return ("smoothleft" if last == "hblur" and b.get("dir") == -1 else
+                "fade" if last == "hblur" else "hblur"), "借运动衔接机位", .24
+    if change and (dist > .25 or scale > .2 or abs(gap) > 1):
+        return ("fade" if last == "dissolve" else "dissolve"), "交代时空变化", .32
+    return "hard", "延续动作或视线", 0
+
+
 def plan_seams(video_path, duration, picks):
     """给每处接缝定类型和时长（时长按强弱拍来）"""
     cap = _cap(video_path) if video_path else None
@@ -802,33 +904,13 @@ def plan_seams(video_path, duration, picks):
     for i in range(len(picks) - 1):
         a, b = picks[i], picks[i + 1]
 
-        boundary = b["bar"] or b["level"] == 2
-        if not boundary or any(kind != "hard" for kind in recent[-4:]):
-            seams.append({"type": "hard", "duration": 0.0, "reason": "拍点直切"})
-            recent.append("hard")
-            continue
-        if a["shot"] == b["shot"]:
-            seams.append({"type": "hard", "duration": 0.0, "reason": "同一镜头内复用"})
-            recent.append("hard")
-            continue
-
-        info = None
-        if cap is not None:
-            f1 = _frame_at(cap, min(duration, a["start"] + a["len"] - 0.05))
-            f2 = _frame_at(cap, b["start"] + 0.05)
-            if f1 is not None and f2 is not None:
-                info = _diff(f1, f2)
-
-        level = int(b.get("level", 1))
-        dur = 0.12 if level >= 2 else (0.18 if level == 0 else 0.16)
-        if b.get("bar"):
-            dur = 0.24
-
-        gap = abs(float(b.get("scale", 0.5)) - float(a.get("scale", 0.5)))
-        kind, why = _pick_type(info, dur, recent, gap=gap)
-        if kind == "hard" or not why:
-            seams.append({"type": "hard", "duration": 0.0, "reason": why or "硬切"})
-            recent.append("hard")
+        f1 = _frame_at(cap, min(duration, a["start"] + a["len"] - .05))
+        f2 = _frame_at(cap, b["start"] + .05)
+        info = _diff(f1, f2) if f1 is not None and f2 is not None else {}
+        kind, why, dur = transition(a, b, info or {}, recent)
+        if kind == "hard":
+            seams.append(dict(type=kind, duration=0., reason=why))
+            recent.append(kind)
             continue
 
         dur = min(dur, 0.35 * min(a["len"], b["len"]))
@@ -912,18 +994,39 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
     fps = float(analysis.get("fps") or 25)
     if abs(fps - round(fps)) < 0.05:
         fps = round(fps)
-    slots = make_slots(detail, bpm, target, intent.get("shot_beats"), fps)
-    for slot in slots:
-        slot["can_split"] = not intent.get("shot_beats") and slot["len"] >= 0.75
-    if not slots:
+    from backend import recut
+    context = analysis.get("_recut", {})
+    cands = context.get("pool") or shot_pool(video_path, analysis, duration, progress_cb=progress_cb)
+    context["pool"] = cands
+    if not cands:
         return None
 
-    cands = shot_pool(video_path, analysis, duration, progress_cb=progress_cb)
-    if not cands:
+    style = semantic.strategy(cands) if mode != "sequence" else "综合"
+    auto = video_path and mode != "sequence" and not intent.get("shot_beats")
+    from backend import vision_director
+    vision = None
+    if video_path and mode != "sequence" and not intent.get("speed_zones"):
+        if progress_cb:
+            progress_cb(78, "查看全片分镜，制定剪辑方向…")
+        vision = vision_director.brief(video_path, duration, target, intent, cands, info, context)
+        if vision:
+            style = vision["genre"]
+    slots = (aesthetics.pace(detail, target, fps, style, (vision or {}).get("pace")) if auto else
+             make_slots(detail, bpm, target, intent.get("shot_beats"), fps, style))
+    aesthetics.prepare(cands)
+    groups = recut.group_events(cands)
+    continuity.link(cands)
+    for slot in slots:
+        slot["can_split"] = not auto and not intent.get("shot_beats") and slot["len"] >= 0.75
+    if not slots:
         return None
 
     # If a long slot cannot fit, subdivide it on a beat and retry the remaining plan.
     while True:
+        if mode != "sequence":
+            semantic.soundtrack(slots, detail, style)
+            semantic.direct(cands, slots, intent, duration)
+            aesthetics.roles(slots)
         picks = arrange(cands, slots, mode=mode, duration=duration)
         if len(picks) == len(slots):
             break
@@ -945,6 +1048,31 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
     if not picks:
         return None
 
+    if mode != "sequence" and video_path and picks:
+        # Retain only the feasible timeline if the source is too short.
+        slots = slots[:len(picks)]
+        seed = context.get("first", picks)
+        issues = context.get("issues", ())
+        if vision:
+            if progress_cb:
+                progress_cb(79, "为每个拍段选择原片画面…")
+            vision_director.allocate(slots, duration, context)
+        if auto and issues and len(seed) == len(slots) and info.get("detail"):
+            revised = recut.retime(slots, detail, fps, issues, seed)
+            semantic.soundtrack(revised, detail, style)
+            semantic.direct(cands, revised, intent, duration)
+            aesthetics.roles(revised)
+            trial = recut.search(cands, revised, seed, duration, issues, fallback=[])
+            if trial:
+                slots, picks = revised, trial
+            else:
+                picks = recut.search(cands, slots, seed, duration, issues, fallback=picks)
+        else:
+            picks = recut.search(cands, slots, seed, duration, issues, fallback=picks)
+        context.setdefault("first", picks)
+
+    for pick, slot in zip(picks, slots):
+        pick["role"] = slot.get("role")
     trans = intent.get("transition")
     if intent.get("speed_zones"):
         trans = {"on": False}
@@ -957,6 +1085,29 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
     else:
         seams = plan_seams(video_path, duration, picks)
 
+    context["slots"] = slots
+    report = None
+    if vision:
+        if progress_cb:
+            progress_cb(80, "复核入选画面，选择每镜剪法…")
+        automatic = not trans or (trans.get("on") and trans.get("type") == "auto")
+        context["auto_motion"] = bool(automatic and not intent.get("motion")
+            and abs(float(intent.get("speed") or 1)-1)<1e-6)
+        report = vision_director.direct(video_path, picks, slots, context, seams,automatic)
+    result = finalize(picks, slots, cands, duration, fps, mode, bpm, target, style, groups, seams)
+    if result and report:
+        context.setdefault("first_shots",report["shots"])
+        for i,shot in enumerate(report["shots"]):
+            shot["applied"] = seams[i-1]["type"] if i else "hard"
+            if shot["cut"] != shot["applied"]:
+                shot["constraint"] = seams[i-1]["reason"]
+        result["meta"]["director"] = report
+    elif result and context.get("vision_error"):
+        result["meta"]["director"] = {"error":context["vision_error"]}
+    return result
+
+
+def finalize(picks, slots, cands, duration, fps, mode, bpm, target, style, groups, seams):
     keep = []
     for i, pick in enumerate(picks):
         start = pick["start"]
@@ -1002,5 +1153,15 @@ def build(analysis, intent, video_path, duration, beats_info=None, mode="free",
                        if abs(float(x.get("scale", 0.5)) - float(y.get("scale", 0.5))) > SIZE_JUMP),
         "avg_seam": round(sum(seams_cost) / max(1, len(seams_cost)), 3),
         "story": _story_text(picks),
+        "strategy": style,
+        "groups": groups,
+        "dialogue": cands[0].get("dialogue_status"),
+        "timing": [{"context": p.get("context"), "people": p.get("people", []), "cause": p.get("cause"),
+                    "linked": p.get("linked"), "risk": p.get("risk"), "visual": p.get("visual"),
+                    "dependency": p.get("dependency"), "phases": p.get("phases"),
+                    "role": p.get("role"), "merit": p.get("merit"), "face": p.get("face"),
+                    "group": p.get("group"), "at": s["at"], "mood": s.get("mood"), "accent": s.get("accent"),
+                    "event": p.get("event"), "concept": p.get("concept")} for p, s in zip(picks, slots)],
+        "outline": semantic.outline(picks, slots),
     }
     return {"keep": keep, "seams": seams, "slots": slots, "meta": meta}

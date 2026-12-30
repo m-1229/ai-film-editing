@@ -1171,3 +1171,11 @@ button:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
   .chat-body:has(.chat-hello:not(.hidden)) .chat-quick button {padding:7px}
   .chat-hello {padding-block:0}
 }
+
+.shot-list { display:flex; overflow-x:auto; gap:10px; scroll-snap-type:x mandatory; padding-bottom:8px }
+.shot-card { flex:0 0 min(225px,100%); scroll-snap-align:start; white-space:normal }
+.shot-card img { display:block; width:100%; aspect-ratio:16/9; object-fit:contain; background:#10202b; border-radius:8px; margin:6px 0 }
+.shot-card .btn { padding:0 8px }
+.bubble:has(.shot-list) { min-width:0; width:100%; overflow:hidden }
+.msg:has(.shot-list) { flex:none }
+.bubble:has(.shot-list) select { margin-top:8px; width:100% }

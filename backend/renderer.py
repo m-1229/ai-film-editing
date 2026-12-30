@@ -44,7 +44,7 @@ def build_keep_ranges(duration, cut_ranges, min_keep=0.15):
     return keep
 
 
-def _mux_full_audio(src_video, out_video, progress_cb=None):
+def _mux_full_audio(src_video, out_video, progress_cb=None, offset=0):
     """把成片的音轨换成「原片从头开始的音轨」
 
     卡点混剪的画面是碎块拼起来的，如果沿用每块自带的音频，
@@ -60,7 +60,7 @@ def _mux_full_audio(src_video, out_video, progress_cb=None):
     cmd = [
         exe, "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(out_video),
-        "-i", str(src_video),
+        "-ss", str(offset), "-i", str(src_video),
         "-map", "0:v:0", "-map", "1:a:0?",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         "-shortest", tmp,
@@ -836,7 +836,7 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
         n = len(segs)
         report(2, f"准备 {n} 个片段…")
         # 动画按源片时间区间挂到片段上，一段只认一个，不叠加
-        mplan = mo.plan_for_segments(motions, segs)
+        mplan = mo.plan_for_segments(motions, segs, (transition or {}).get("seams"))
         if motions and not mplan:
             _note(notes, "画面动画的时间段没落在任何保留片段里，这次没加")
         size = (info.get("width") or 0, info.get("height") or 0)
@@ -928,7 +928,7 @@ def _render_ffmpeg(video_path, out_path, segs, progress_cb=None, cancel_flag=Non
         if mux_full:
             bail()
             report(74, "铺原音轨…")
-            _mux_full_audio(video_path, merged)
+            _mux_full_audio(video_path, merged, offset=(transition or {}).get("audio_offset", 0))
             cur = merged
 
         # ---- 3.5 轻度降噪（只压人声原音轨，必须在混 BGM 之前）----

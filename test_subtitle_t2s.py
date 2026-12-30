@@ -110,6 +110,86 @@ def main():
         check("build_ass 输出无繁体残留", not any(ch in ass_out for ch in trad_chars))
         check("build_ass 保留 10 条 Dialogue", ass_out.count("Dialogue:") == 10, ass_out.count("Dialogue:"))
 
+    print("\n== F. 旧缓存兼容：缺少/空 language 不执行繁转简 ==")
+    base_segs = [
+        {"start": 0.0, "end": 2.5, "text": "這是一段舊快取測試。",
+         "words": [{"start": 0.0, "end": 1.0, "text": "這是一段"},
+                   {"start": 1.0, "end": 2.5, "text": "舊快取測試。"}]},
+        {"start": 2.6, "end": 5.0, "text": "永遠優先，暗藏風險。",
+         "words": [{"start": 2.6, "end": 3.8, "text": "永遠優先，"},
+                   {"start": 3.8, "end": 5.0, "text": "暗藏風險。"}]},
+    ]
+
+    def write_cache(td, payload):
+        cp = Path(td) / "asr_cache.json"
+        cp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return cp
+
+    with tempfile.TemporaryDirectory() as td:
+        payload = {"segments": base_segs, "word_level": True, "empty": False}
+        cp = write_cache(td, payload)
+        before = cp.read_text(encoding="utf-8")
+        loaded = st._read_cache([cp], need_words=True)
+        check("F1 旧缓存缺 language 字段保持繁体原样",
+              loaded is not None and [x["text"] for x in loaded] == [x["text"] for x in base_segs],
+              [x["text"] for x in (loaded or [])])
+        check("F2 旧缓存缺 language 字段结构与词级时间戳不变",
+              loaded is not None and loaded == base_segs, loaded)
+        after = cp.read_text(encoding="utf-8")
+        check("F3 读取后未改写旧缓存文件（未补写 language）",
+              after == before and "language" not in json.loads(after), after[:120])
+
+    for label, marker in [("F4 语言为空字符串", ""), ("F5 语言为 None", None),
+                          ("F6 语言为纯空白", "   ")]:
+        with tempfile.TemporaryDirectory() as td:
+            payload = {"segments": base_segs, "word_level": True,
+                       "language": marker, "empty": False}
+            cp = write_cache(td, payload)
+            loaded = st._read_cache([cp], need_words=True)
+            check(f"{label} 保持繁体原样",
+                  loaded is not None and [x["text"] for x in loaded] == [x["text"] for x in base_segs],
+                  [x["text"] for x in (loaded or [])])
+
+    print("\n== G. 明确标记非中文缓存：不执行繁转简 ==")
+    for lang in ("en", "ja"):
+        with tempfile.TemporaryDirectory() as td:
+            payload = {"segments": base_segs, "word_level": True,
+                       "language": lang, "empty": False}
+            cp = write_cache(td, payload)
+            before = cp.read_text(encoding="utf-8")
+            loaded = st._read_cache([cp], need_words=True)
+            check(f"G1-{lang} 非中文缓存原样返回且结构不变",
+                  loaded == base_segs, [x["text"] for x in (loaded or [])])
+            check(f"G2-{lang} 非中文缓存磁盘文件不变",
+                  cp.read_text(encoding="utf-8") == before)
+
+    print("\n== H. 明确标记中文缓存：正常繁转简且保留结构 ==")
+    for lang in ("zh", "zh-CN", " ZH "):
+        with tempfile.TemporaryDirectory() as td:
+            payload = {"segments": base_segs, "word_level": True,
+                       "language": lang, "empty": False}
+            cp = write_cache(td, payload)
+            before = cp.read_text(encoding="utf-8")
+            loaded = st._read_cache([cp], need_words=True)
+            check(f"H1-{lang!r} 中文缓存转简体",
+                  loaded is not None
+                  and [x["text"] for x in loaded] == ["这是一段旧快取测试。", "永远优先，暗藏风险。"],
+                  [x["text"] for x in (loaded or [])])
+            check(f"H2-{lang!r} 保留 raw_text、时间戳与顺序",
+                  loaded is not None
+                  and [x.get("raw_text") for x in loaded] == [x["text"] for x in base_segs]
+                  and [x["start"] for x in loaded] == [x["start"] for x in base_segs]
+                  and [x["end"] for x in loaded] == [x["end"] for x in base_segs],
+                  loaded)
+            check(f"H3-{lang!r} 词级 words 同步转简体并保留时间戳",
+                  loaded is not None
+                  and [w["text"] for w in loaded[0]["words"]] == ["这是一段", "旧快取测试。"]
+                  and [w["start"] for w in loaded[0]["words"]]
+                  == [w["start"] for w in base_segs[0]["words"]],
+                  (loaded or [{}])[0].get("words"))
+            check(f"H4-{lang!r} 中文缓存磁盘文件不被改写",
+                  cp.read_text(encoding="utf-8") == before)
+
     print(f"\n结果: {OK} 通过, {len(FAIL)} 失败")
     if FAIL:
         print("失败项:", FAIL)

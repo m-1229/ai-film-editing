@@ -1406,6 +1406,8 @@ def _beat_plan(analysis, intent, video_path, dur, progress_cb=None):
                                      beats_info=info, mode=mode,
                                      progress_cb=progress_cb)
         except Exception:
+            import logging
+            logging.getLogger(__name__).exception("混剪排镜失败")
             arranged = None
 
     if arranged and arranged.get("keep"):
@@ -1540,6 +1542,12 @@ def _beat_plan_arranged(analysis, intent, video_path, dur, info, arranged, progr
             "transitions": meta.get("transition_count"),
             "transition_kinds": kinds,
             "story": meta.get("story") or "",
+            "director": meta.get("director"),
+            "dialogue": meta.get("dialogue"),
+            "groups": meta.get("groups"),
+            "strategy": meta.get("strategy"),
+            "timing": meta.get("timing", []),
+            "outline": meta.get("outline") or "",
             "sizes": meta.get("sizes") or [],
             "size_jumps": meta.get("size_jumps"),
             "avg_seam": meta.get("avg_seam"),
@@ -1765,6 +1773,12 @@ def _apply_effects(plan, intent, dur):
             gripes.append("画面动画的时段没落在保留的片段里，这次没加")
     else:
         plan["motion"] = []
+        shots = ((plan.get("beat") or {}).get("director") or {}).get("shots", [])
+        for i,shot in enumerate(shots):
+            kind = shot.get("motion","none")
+            if kind in ("zoom_in","zoom_out","drift","punch"):
+                end = shots[i+1]["at"] if i+1<len(shots) else plan["after"]
+                plan["motion"].append(dict(start=shot["at"],end=end,kind=kind,strength=.38))
 
     if gripes:
         plan["warning"] = "；".join([x for x in [plan.get("warning")] + gripes if x])
@@ -1937,7 +1951,17 @@ def describe(intent, plan=None):
             bits.append("按拍点和音乐强弱调整镜头长度")
         # 排镜是按景别曲线走的，把走向说出来，用户才知道这不是随机拼的
         story = ((plan or {}).get("beat") or {}).get("story")
-        if story:
+        outline = ((plan or {}).get("beat") or {}).get("outline")
+        vision = ((plan or {}).get("beat") or {}).get("director") or {}
+        if vision.get("model"):
+            bits.append("视觉导演 · " + vision["concept"] + " " + vision["arc"].rstrip("。"))
+            if vision.get("error") or vision.get("warning"):
+                bits.append(vision.get("error") or vision.get("warning"))
+        elif vision.get("error"):
+            bits.append(vision["error"])
+        elif outline:
+            bits.append((plan["beat"].get("strategy") or "") + "导演编排：" + outline)
+        elif story:
             bits.append("镜头语言：" + story)
 
     # 字幕 / BGM / 变速 / 转场

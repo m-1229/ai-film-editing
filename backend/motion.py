@@ -121,7 +121,7 @@ def filter_for(kind, strength, dur, fps, w, h):
     return _zoompan(z, w, h, fps, jx, jy)
 
 
-def plan_for_segments(motions, segs):
+def plan_for_segments(motions, segs, seams=None):
     """把「成片时间区间」映射到「片段索引」
 
     motions: [{"start":10,"end":20,"kind":"zoom_in","strength":0.6}, ...]
@@ -131,9 +131,7 @@ def plan_for_segments(motions, segs):
     规则：一段保留区间与运动区间重叠超过自身一半，就整段套用；
     多个运动都命中时，取重叠最多的那个（不做叠加，叠加容易糊）。
 
-    注意：这里按片段时长累计推算成片位置，没有扣转场重叠，
-    十来个接缝的累计偏差在 1–3 秒内。动画是「整段生效」，
-    这点偏差通常不会落到别的镜头上。
+    逐镜转场的尾部余量归入下一镜，避免后面的动画逐渐偏移。
     """
     out = {}
     if not motions:
@@ -143,6 +141,8 @@ def plan_for_segments(motions, segs):
     for i, seg in enumerate(segs or []):
         span = max(1e-6, float(seg["end"]) - float(seg["start"]))
         out_len = span / max(1e-6, float(seg.get("speed") or 1.0))
+        if seams and i < len(seams) and seams[i].get("type")!="hard":
+            out_len = max(1e-6, out_len-float(seams[i].get("duration") or 0))
         s0, s1 = at, at + out_len
         at = s1
 

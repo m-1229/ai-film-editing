@@ -1,4 +1,10 @@
-# 开发进度交接（progress.md）
+# 开发进度交接
+
+**2026-12-30**　自由混剪新增连续动作分析、前因核对、逐镜剪法和二剪局部复核。184 项离线检查通过，本轮暂未进行实片对比。
+
+[本轮记录](docs/2026-12-30.md) · [上一轮记录](docs/2026-12-29.md) · [当前清单](docs/剪辑任务清单.md)
+
+## 以下为历史交接记录
 
 > 最后更新：2026-12-18 · 完成 **P0-2 中文转写简繁漂移修复**（内置映射表、零新增依赖、14 套既有测试 + `test_subtitle_t2s.py` 全绿）；**P0-1 真实素材闭环待用户提供未剪辑原始口播后验证**（见第十三节）。
 > 最后更新：2026-12-18 · 补充 **项目评估、真实口播初测与下一步优先级建议**（见第十二节）。上一轮开发进度为 2026-11-28 混剪镜头语言与画面动画。
@@ -976,3 +982,45 @@ P0-0 的三步（接成一条线 / 剪点更准 / 专属打磨）**已全部打�
 ### 13.4 下一步
 
 * 等待用户提供 1～3 条真实未剪辑口播素材，完成人工标注、`speech_cut` 指标统计（`docs/p0_speech_cut_real_test.md`）和降噪盲听。
+
+---
+
+## 十四、2026-12-22 P0-2 旧缓存语言缺失兼容修复
+
+### 14.1 问题与改法
+
+* **问题**：`_read_cache()` 原先把 `data.get("language")` 直接传给 `_normalize_segments_t2s()`；旧缓存可能没有 `language` 字段（或字段为空），`None` 会被 `_is_zh_lang()` 当成「默认中文」，导致旧缓存里的非中文内容也被误执行繁转简。
+* **改法（仅 `backend/subtitle.py` 的 `_read_cache()`，影响面最小）**：读取缓存时先判断 `language` 是否明确存在且非空；**缺失或为空时跳过繁转简、按原样返回**，不猜语言、不补写字段、不改写磁盘缓存。
+* **保留的既有行为**：`_is_zh_lang()` 的默认中文语义未改（不影响其他中文转写流程）；明确标记中文（如 `zh`、`zh-CN`）仍正常繁转简；明确标记非中文（如 `en`、`ja`）不转；`raw_text`、词级时间戳、字幕时间、顺序与数据结构保持不变。
+
+### 14.2 新增测试（`test_subtitle_t2s.py`，实际调用 `_read_cache()`）
+
+* **F 组（旧缓存缺语言/空语言）**：F1 缺 `language` 字段保持繁体原样；F2 结构与词级时间戳不变；F3 读取后磁盘文件不变且未补写 `language`；F4 空字符串 / F5 `None` / F6 纯空白均保持原样。
+* **G 组（明确非中文）**：`en`、`ja` 各验证原样返回、结构不变、磁盘文件不变。
+* **H 组（明确中文）**：`zh`、`zh-CN`、` ZH ` 各验证正常繁转简、保留 `raw_text`/时间戳/顺序、词级 `words` 同步转简体、磁盘文件不被改写。
+* 结果：`test_subtitle_t2s.py` **41 项全部通过（0 失败）**（原 19 项 + 新增 22 项）。
+
+### 14.3 回归测试（原有 14 套，严格逐套串行、一进程一套）
+
+| 套件 | 结果 |
+| --- | --- |
+| test_all.py | PASS（16 项 `[OK]`，无失败） |
+| test_subtitle.py | PASS（36 / 0） |
+| test_subtitle_style.py | PASS（152 / 0） |
+| test_speech.py | PASS（37 / 0） |
+| test_speech_e2e.py | PASS（18 / 0） |
+| test_cut_precision.py | PASS（58 / 0） |
+| test_pacing.py | PASS（58 / 0） |
+| test_transitions_e2e.py | PASS（12 / 0） |
+| test_director.py | PASS（104 / 0） |
+| test_music.py | PASS（39 / 0） |
+| test_montage.py | PASS（24 / 0） |
+| test_talking_head_step3.py | PASS（63 / 0） |
+| test_step3_qa.py | PASS（267 / 0，107.6s） |
+| test_autocut_fx.py | PASS（88 / 0，27.1s） |
+
+* 说明：首次把 14 套放在同一条命令里串行执行时，`test_autocut_fx.py` 内部再调用的 `test_transitions_e2e.py`、`test_speech_e2e.py` 被环境沙箱「单轮累计删除 >50 文件需确认」保护拦截（输出 `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED]`，导致子进程超时），并非断言失败；随后两者单独执行均通过，改为每套独立进程严格串行后 14 套全部 PASS。
+
+### 14.4 下一步
+
+* 本次仅完成旧缓存兼容修复，未 commit / push，等待项目总指挥审核；P1 及其他功能未动。

@@ -1064,6 +1064,17 @@ def _finish_talking_review(jid, draft, change=None):
                        "kept": plan["after"], "removed": plan["saved"]})
 
 
+def _finish_montage_review(jid, draft, reply):
+    from backend import montage_review
+    points = montage_review.cards(draft)
+    plan = draft["plan"]
+    data = dict(draft["base"], review_id=jid, review_kind="montage", points=points,
+                focus=draft.get("focus", 1),
+                plan=plan, reply=reply, no_render=True, kept=plan["after"], removed=plan["saved"])
+    update_job(jid, status="done", progress=100, message="混剪方案待确认",
+               _draft=dict(draft, points=points), result=data)
+
+
 @app.post("/api/direct/review")
 def api_direct_review():
     from backend import talking_head
@@ -1078,6 +1089,16 @@ def api_direct_review():
     if not draft or not draft["source_key"] or _cache_key(data.get("path", "")) != draft["source_key"]:
         return jsonify(ok=False, error="方案已过期或素材已改变，请重新分析。"), 409
     action = data.get("action")
+    montage_mode = draft.get("kind") == "montage"
+    if montage_mode and action == "revise":
+        from backend import montage_review
+        try:
+            revised, reply = montage_review.revise(draft, str(data.get("text") or ""))
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        jid = new_job("direct")
+        _finish_montage_review(jid, revised, reply)
+        return jsonify(ok=True, job=jid)
     point = None
     if action == "revise":
         try:
@@ -1114,13 +1135,19 @@ def api_direct_review():
             options = draft["effects"]
             notes = []
             if point is not None:
-                segs, transition = talking_head.preview(point, plan)
+                if montage_mode:
+                    from backend import montage_review
+                    segs, transition = montage_review.preview(plan, point["id"]-1)
+                    notes.append("预览相邻镜头和原片节奏，字幕、动画与配乐在整片应用。")
+                else:
+                    segs, transition = talking_head.preview(point, plan)
                 destination = OUTPUT_DIR.parent / "cache" / "review" / f"{review_id}_{point['id']}.mp4"
                 subtitle = bgm = None
             else:
                 segs, transition = plan["keep_ranges"], plan["transition"]
                 stamp = time.strftime("%m%d_%H%M%S")
-                destination = OUTPUT_DIR / f"{Path(path).stem}_口播粗剪_{stamp}_{jid}.mp4"
+                label = "卡点混剪" if montage_mode else "口播粗剪"
+                destination = OUTPUT_DIR / f"{Path(path).stem}_{label}_{stamp}_{jid}.mp4"
                 sub_cfg = plan.get("subtitle") or {}
                 subtitle = ({"cues": draft["cues"], "style": _sub_style(sub_cfg)}
                             if sub_cfg.get("on") and draft["cues"] else None)
@@ -1138,6 +1165,7 @@ def api_direct_review():
                 render_cut(path, str(staged), segs,
                            progress_cb=lambda p, m="": update_job(jid, progress=p * 0.95, message=m),
                            cancel_flag=lambda: is_cancelled(jid), transition=transition,
+                           audio_mode="full" if montage_mode else "clip",
                            subtitle=subtitle, bgm=bgm, frame=_frame_cfg(options.get("frame")),
                            denoise=bool(options.get("denoise")), notes=notes,
                            motions=_motion_cfg(plan.get("motion")) if point is None else None)
@@ -1157,8 +1185,11 @@ def api_direct_review():
             else:
                 result = dict(saved["result"], no_render=False, output=str(destination),
                               name=destination.name, size_mb=round(destination.stat().st_size / 1048576, 2),
-                              reply="已按确认的口播方案出片。" + ("\n" + "\n".join(notes) if notes else ""))
-            update_job(jid, status="done", progress=100, message="预览已生成" if point else "口播成片完成",
+                              reply="已按确认的方案出片。" + ("\n" + "\n".join(notes) if notes else ""))
+                if montage_mode:
+                    result.pop("review_id", None)
+                    result.pop("points", None)
+            update_job(jid, status="done", progress=100, message="预览已生成" if point else "成片完成",
                        result=result)
         except RenderCancelled:
             update_job(jid, status="cancelled", message="已取消")
@@ -1337,7 +1368,9 @@ def api_direct():
 
             # 3) 排方案（目标时长 / 类型开关 / 卡点排镜都在这里）
             update_job(jid, progress=prog["an_end"] + 2, message="按需求排剪辑方案…")
-            plan = director.build_plan(analysis, intent, video_path=path,
+            recut_context = {}
+            plan_analysis = dict(analysis, _recut=recut_context)
+            plan = director.build_plan(plan_analysis, intent, video_path=path,
                                        duration=analysis.get("duration"), progress_cb=pcb)
             if is_cancelled(jid):
                 update_job(jid, status="cancelled", message="已取消")
@@ -1399,6 +1432,15 @@ def api_direct():
                            result=base)
                 return
 
+            if (not want_render and recut_context.get("first") and plan.get("seams")
+                    and plan.get("beat", {}).get("mode") == "free"
+                    and not plan.get("speed_zones") and float(plan.get("speed") or 1) == 1):
+                draft = dict(kind="montage", path=str(path), source_key=key, effects=effects,
+                             analysis=base["analysis"], intent=intent, base=base, cues=cues or [],
+                             plan=plan, locks=set(), picks=recut_context["first"],
+                             slots=recut_context["slots"], pool=recut_context["pool"])
+                _finish_montage_review(jid, draft, f"共 {len(draft['picks'])} 个镜头。可说「锁定第1个镜头，只改第三处」。")
+                return
             if not want_render:
                 update_job(jid, status="done", progress=100, message="方案已排好",
                            result=dict(base, no_render=True,
@@ -1422,24 +1464,67 @@ def api_direct():
                 shutil.copy2(path, out)
             else:
                 dir_notes = []
-                render_cut(
-                    str(path), str(out), plan["keep_ranges"],
-                    progress_cb=rcb, cancel_flag=lambda: is_cancelled(jid),
-                    audio_mode=plan.get("audio_mode") or "clip",
-                    speed=speed,
-                    transition=plan.get("transition"),
-                    bgm=({"path": bgm_path,
-                          "volume": bgm_cfg.get("volume", 0.24),
-                          "keep_original": bgm_cfg.get("keep_original", True),
-                          "duck": bool(bgm_cfg.get("duck")),
-                          } if bgm_path else None),
-                    subtitle=({"cues": cues, "style": _sub_style(plan.get("subtitle") or {})}
-                              if cues else None),
-                    frame=dir_frame,
-                    denoise=dir_denoise,
-                    motions=dir_motion,
-                    notes=dir_notes,
-                )
+                def render_version(plan, destination, callback=None):
+                    render_cut(
+                        str(path), str(destination), plan["keep_ranges"],
+                        progress_cb=callback, cancel_flag=lambda: is_cancelled(jid),
+                        audio_mode=plan.get("audio_mode") or "clip",
+                        speed=speed,
+                        transition=plan.get("transition"),
+                        bgm=({"path": bgm_path,
+                              "volume": bgm_cfg.get("volume", 0.24),
+                              "keep_original": bgm_cfg.get("keep_original", True),
+                              "duck": bool(bgm_cfg.get("duck")),
+                              } if bgm_path else None),
+                        subtitle=({"cues": cues, "style": _sub_style(plan.get("subtitle") or {})}
+                                  if cues else None),
+                        frame=dir_frame,
+                        denoise=dir_denoise,
+                        motions=_motion_cfg(plan.get("motion")),
+                        notes=dir_notes,
+                    )
+                render_version(plan, out, rcb)
+                beat_plan = plan.get("beat") or {}
+                if (beat_plan.get("timing") and beat_plan.get("mode") == "free"
+                        and abs(speed-1) < 1e-6 and not plan.get("speed_zones")
+                        and not is_cancelled(jid)):
+                    from backend import recut
+
+                    def revise(issues):
+                        update_job(jid, message="根据成片检查结果重新排镜…")
+                        recut_context["issues"] = issues
+                        return director.build_plan(plan_analysis, intent, video_path=path,
+                                                   duration=analysis["duration"])
+
+                    try:
+                        update_job(jid, message="逐帧检查成片接缝…")
+                        base_plan = plan
+                        plan = recut.review(out, plan, revise, render_version,
+                                            lambda: is_cancelled(jid))
+                        base["plan"] = plan
+                        report = plan["beat"]["review"]
+                        count = len(report["first"]["issues"])
+                        if report["accepted"]:
+                            reply = director.describe(intent, plan) + reply[len(director.describe(intent, base_plan)):]
+                            remaining = len(report["second"]["issues"])
+                            reply += f"\n成片自审标记 {count} 项，二剪后保留 {remaining} 项待复核。"
+                        else:
+                            reply += f"\n成片自审标记 {count} 项，保留首剪。"
+                    except RenderCancelled:
+                        raise
+                    except Exception:
+                        app.logger.exception("成片自审未完成")
+                        reply += "\n成片自审未完成，保留首剪。"
+                    audit = (plan.get("beat") or {}).get("review") or {}
+                    if audit.get("verdict"):
+                        decision = audit["verdict"]
+                        vote = {"A":"首剪", "B":"二剪", "tie":"接近"}[decision["prefer"]]
+                        reply += f"\n视觉模型偏好（{vote}）：{decision['note']}"
+                        if not audit["accepted"] and decision["prefer"] == "B":
+                            reply += "\n二剪未通过综合检查，已保留首剪。"
+                    elif audit.get("first", {}).get("director_error"):
+                        reply += "\n" + audit["first"]["director_error"]
+                    base["reply"] = reply
                 if dir_notes:
                     reply += "\n" + "；".join(dir_notes)
                     base["reply"] = reply

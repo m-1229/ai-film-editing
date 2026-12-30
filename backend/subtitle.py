@@ -218,7 +218,14 @@ def _read_cache(paths, need_words=False):
             return []
         if need_words and not segs[0].get("words"):
             continue
-        return _normalize_segments_t2s(segs, data.get("language"))
+        # 缓存必须自己明确写了语言才做繁转简：旧缓存可能没有 language 字段、
+        # 或字段为空，这时不猜语言、按原样返回，避免把非中文内容误转
+        lang = data.get("language")
+        if isinstance(lang, str):
+            lang = lang.strip()
+        if not lang:
+            return segs
+        return _normalize_segments_t2s(segs, lang)
     return None
 
 
