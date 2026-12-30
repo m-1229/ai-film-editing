@@ -21,7 +21,7 @@ J 全量回归         → 七份老用例一份不能红
 转写打桩（本机没有稳定的人声素材，桩结构照 faster-whisper 真输出造）；
 渲染是真渲染，用的是 projects/test_rough.mp4（20.5s，有人声、有静音段）。
 
-跑法： D:/Python311/python.exe test_autocut_fx.py
+跑法： python -m tests.test_autocut_fx
 """
 
 import copy
@@ -36,15 +36,13 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from backend import audio_fx, exporter, server, subtitle  # noqa: E402
 from utils.ffmpeg_setup import ensure_ffmpeg  # noqa: E402
 
-PYTHON = "D:/Python311/python.exe"
-if not Path(PYTHON).exists():
-    PYTHON = sys.executable
+PYTHON = sys.executable
 
 SRC = ROOT / "projects" / "test_rough.mp4"
 OUTPUT_DIR = ROOT / "projects" / "output"
@@ -602,7 +600,7 @@ def main():
             for attempt in (1, 2):
                 try:
                     with open(log, "w", encoding="utf-8", errors="replace") as fh:
-                        rc = subprocess.run([PYTHON, str(ROOT / name)], cwd=str(ROOT),
+                        rc = subprocess.run([PYTHON, "-m", "tests." + Path(name).stem], cwd=str(ROOT),
                                             stdout=fh, stderr=subprocess.STDOUT,
                                             timeout=60).returncode
                 except subprocess.TimeoutExpired:

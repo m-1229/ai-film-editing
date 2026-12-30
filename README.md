@@ -1,16 +1,17 @@
 # AI 智能剪辑工具
 
-[最新迭代](docs/2026-12-30.md) · [剪辑任务清单](docs/剪辑任务清单.md) · [历史进度](progress.md)
+本地视频剪辑工作台，支持口播粗剪、卡点混剪、逐镜预览和分镜修改。可以直接渲染成片，也可以导出剪辑区间、分段素材和字幕，交给剪映、Premiere 或 DaVinci 继续精调。
 
-**[在线预览](https://m-1229.github.io/ai-film-editing/)** —— 不用安装，浏览器里直接看界面。
+**[在线体验](https://m-1229.github.io/ai-film-editing/)** · [安装](#安装) · [卡点混剪](#卡点混剪) · [多模态导演](#可选的本地多模态导演) · [最新迭代](docs/2026-12-30.md) · [任务清单](docs/剪辑任务清单.md)
 
-页面是静态演示：界面和交互都是真的，能点开示例素材、跑完分析、看剪辑决策列表，
-但背后没有后端，不会真的产生视频文件。想实际用，看下面的安装。
+在线演示使用示例素材和模拟结果。实际剪辑请在本地启动应用。
 
-本地运行的 AI 视频粗剪工具。选中素材点一下，它会自己判断该剪掉哪些部分，
-渲染出成片，并导出一份能拿到剪映、Premiere、DaVinci 里继续调整的工程包。
+| 平台 | 首次安装 | 启动 |
+| --- | --- | --- |
+| Windows | 双击 `install.bat` | 双击 `启动程序.bat` |
+| macOS / Linux | `bash install.sh` | `bash start.sh` |
 
-全程在本机完成：视频不上传，语音转写也用本地模型，不联网。
+首次安装需要联网下载依赖。基础剪辑、语音转写和可选的视觉模型在本机运行。启用外部文字模型后，需求解析会调用配置的服务。
 
 ## 界面
 
@@ -133,7 +134,7 @@
 
 在项目虚拟环境中运行 `python tools/install_clip.py` 可安装可选的本地语义模型。模型来自 [Xenova/clip-vit-base-patch32](https://huggingface.co/Xenova/clip-vit-base-patch32)，下载到 `models/clip`。已安装时，在对话里说「卡点混剪，20秒」，勾选「打乱镜头」即可自动按五个段落排镜。也可以说「卡点混剪，20秒，最后突出演奏」。未安装时使用基础画面特征排镜。
 
-自由混剪会从每个镜头抽取最多 32 帧估计局部运动，从中每秒约取 2 帧用于内容识别，短镜头尽量取 5 帧。系统按镜头投票选择运动、剧情、旅行或综合策略。指定每几拍切换时，策略不改写指定拍数。音轨的相对响度、高频活动和起音强度用于估计渐强、回落等变化，并参与动作峰值与重拍的匹配。没有可靠音轨时跳过这一步。
+自由混剪顺序解码镜头，记录相邻帧变化，再从每个镜头抽取最多 32 帧估计局部运动，从中每秒约取 2 帧用于内容识别，短镜头尽量取 5 帧。系统按镜头投票选择运动、剧情、旅行或综合策略。指定每几拍切换时，策略不改写指定拍数。音轨的相对响度、高频活动和起音强度用于估计渐强、回落等变化，并参与动作峰值与重拍的匹配。没有可靠音轨时跳过这一步。
 
 排镜结果的 `plan.beat.strategy` 记录策略，`timing` 中的 `at` 是成片时间，`accent` 是相对该段起点的重音偏移，`event` 是原片中估计的动作起点、峰值与终点（秒）。镜头晃动、叠化和光照变化都可能被误判为动作。
 
@@ -141,9 +142,9 @@
 
 在 Windows x64 上将 [llama.cpp b8500 Vulkan](https://github.com/ggml-org/llama.cpp/releases/tag/b8500) 的 Windows Vulkan x64 包连同 DLL 解压至 `models/director/runtime/`，确认目录内有 `llama-server.exe`。运行 `python tools/install_director.py` 下载并校验 [Qwen3-VL 4B Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) Q4_K_M 与 Q8_0 视觉投影。下载约 3 GB，分片合并需要额外磁盘空间。模型和运行时均不随仓库分发。
 
-开启「打乱镜头」使用自由卡点混剪。模型读取带时间标记的原片抽帧、节拍、可用的语音转写，选择创作方向、节奏与各镜头期望位置。排镜器在时长、重叠和可用素材约束下选段。模型复看候选镜头的前、中、后画面，提出逐镜手法和理由。界面可展开「查看导演分镜与复看记录」，`plan.beat.director.shots` 中的 target 是期望中心时刻，source 是实际入点，cut 和 applied 分别是提议和执行手法。
+开启「打乱镜头」使用自由卡点混剪。模型读取带时间标记的原片抽帧、节拍、可用的语音转写，选择创作方向、节奏与各镜头期望位置。排镜器在时长、重叠和可用素材约束下选段。模型查看候选镜头的五帧序列，提出逐镜手法和理由。系统核对前因、动作方向和视线，再确定剪法与镜内运动。界面可展开「查看导演分镜与复看记录」，`plan.beat.director.shots` 中的 target 是期望中心时刻，source 是实际入点，cut 和 applied 分别是提议和执行手法。
 
-常速直接出片时，系统解码渲染结果，抽取各镜头画面给模型复看。有疑点时尝试重剪，并按相同时间对比 A/B 两版。模型可否决二剪，二剪还要满足帧数及质量检查。手动锁定后确认的方案不自动重排。模型通过抽帧理解视频，不直接听原声，可能漏掉短动作或误判人物。音乐强度来自音频分析器。默认使用仅本机可访问、空闲后自动关闭的推理进程。没有模型时沿用原排镜，设置环境变量 `MONTAGE_VISION=0` 可禁用。文字需求的大模型配置独立于本地视觉推理。
+常速直接出片时，系统解码渲染结果，抽取各镜头画面给模型复看。有疑点时尝试重剪，按目标镜头核对实际改动并局部复看，试改记录见 `plan.beat.review.repairs`。模型可否决二剪，二剪还要满足帧数及质量检查。手动锁定后确认的方案不自动重排。模型通过抽帧理解视频，不直接听原声，可能漏掉短动作或误判人物。音乐强度来自音频分析器。默认使用仅本机可访问、空闲后自动关闭的推理进程。没有模型时沿用原排镜，设置环境变量 `MONTAGE_VISION=0` 可禁用。文字需求的大模型配置独立于本地视觉推理。
 
 ### 人物、剧情与画面评价
 
@@ -316,40 +317,20 @@ Windows 上 `start.bat` 和中文名的 `启动程序.bat` 是同一个入口，
 
 ## 项目结构
 
-```text
-.
-├── install.bat          # Windows 一键安装
-├── install.sh           # macOS / Linux 一键安装
-├── start.bat            # Windows 一键启动
-├── start.sh             # macOS / Linux 一键启动
-├── setup_env.py         # 安装器：建 venv、装依赖、校验 FFmpeg、自检
-├── main.py              # 入口：web（默认）/ analyze / gui
-├── backend/
-│   ├── server.py        # HTTP 服务、任务队列、结果缓存
-│   ├── ai_analyzer.py   # 镜头、静音、静止、重复、黑场检测
-│   ├── autocut.py       # 粗剪决策（三档力度）
-│   ├── speech_cut.py    # 语气词、重说、按句切
-│   ├── subtitle.py      # 转写、断句、ASS 生成与烧录
-│   ├── renderer.py      # FFmpeg 渲染管线
-│   ├── pacing.py        # 转场与节奏
-│   ├── audio_fx.py      # 音量归一、降噪、混音
-│   ├── exporter.py      # 精调包导出
-│   ├── director.py      # 对话式剪辑
-│   └── style_copier.py  # 参考风格提取
-├── web/                 # 前端（原生 HTML / CSS / JS）
-├── demo/                # 在线演示层：拦下接口请求，返回示例数据
-├── docs/                # 由 tools/sync_demo.py 生成的静态演示页
-├── tools/
-│   └── sync_demo.py     # 把 web/ 打包成 docs/
-├── assets/screenshots/  # README 里的界面截图
-├── utils/               # FFmpeg 定位、视频下载
-└── gui/                 # 旧版 Tkinter 界面
-```
+| 目录 | 内容 |
+| --- | --- |
+| [backend/](backend/) | 本地服务、分析、剪辑导演、渲染和工程导出 |
+| [web/](web/) | 本地工作台界面，供静态演示复用 |
+| [docs/](docs/) | 迭代记录、任务清单、历史规划和 GitHub Pages |
+| [tests/](tests/) | 单元测试、离线回归和端到端套件 |
+| [tools/](tools/) | 可选模型安装与演示同步脚本 |
+| [assets/](assets/) | 界面截图、YuNet 模型及许可 |
+| [utils/](utils/) | FFmpeg 定位和下载工具 |
+| [gui/](gui/) | `python main.py gui` 使用的 Tkinter 界面 |
 
-`models/`、`bin/`、`music/`、`projects/` 为运行时目录，不纳入版本库。
+根目录保留启动和安装入口、`main.py`、`setup_env.py` 和依赖清单。`models/`、`bin/`、`music/`、`projects/` 为本地运行目录，不纳入版本库。
 
-`docs/` 是生成物，不要手改。改过 `web/` 之后执行 `python tools/sync_demo.py` 重新生成，
-否则线上演示页会停在旧版本。本地运行完全不读 `docs/`。
+在项目虚拟环境运行 `python -m tests.check_editing` 可进行离线回归。修改工作台界面后运行 `python tools/sync_demo.py` 同步在线演示。详见[测试说明](tests/README.md)和[演示维护说明](docs/README.md)。
 
 ## 卸载
 

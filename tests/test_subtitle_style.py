@@ -8,7 +8,7 @@ B. 词时间对齐：cue 文本是 segment 文本切出来的，按「去标点�
    切点落在词中间要按字符占比插值；对不上就**退化成整句显示**，绝不错位
 C. server._sub_style 透传：新键进得去、老键行为不变
 
-跑法： D:/Python311/python.exe test_subtitle_style.py
+跑法： python -m tests.test_subtitle_style
 """
 
 import re

@@ -15,7 +15,7 @@
   H 无词时间降级
   I box_alpha 已知限制复核
 
-用法：D:/Python311/python.exe test_step3_qa.py
+用法：python -m tests.test_step3_qa
       QA_ONLY=A,C python ...   （只跑指定小节，排查用）
 """
 
@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)

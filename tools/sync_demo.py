@@ -2,21 +2,19 @@
 # -*- coding: utf-8 -*-
 """生成 GitHub Pages 用的静态演示版（docs/）。
 
-源文件永远是 web/，docs/ 只是生成物，不要手改。
-改完界面后重新跑一次本脚本即可。
+共用界面从 web/ 同步。演示接口、样式、示例素材和文档只保留在 docs/。
 
 用法：
     python tools/sync_demo.py
 """
 
 import shutil
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
-DEMO = ROOT / "demo"
 OUT = ROOT / "docs"
+SHARED = ("app.js", "style.css", "icon.ico", "icon.png", "dusk.svg")
 
 REPO_URL = "https://github.com/m-1229/ai-film-editing"
 
@@ -38,28 +36,13 @@ def fail(msg):
 def main():
     if not (WEB / "index.html").exists():
         fail("找不到 web/index.html，请在项目根目录运行本脚本")
-    if not (DEMO / "demo.js").exists():
-        fail("找不到 demo/demo.js")
+    for name in ("demo.js", "demo.css", "assets/sample.mp4"):
+        if not (OUT / name).is_file():
+            fail("缺少演示资源 docs/%s，请从版本库恢复" % name)
 
-    for name in ("app.js", "style.css", "icon.ico", "icon.png", "dusk.svg"):
+    for name in SHARED:
         if not (WEB / name).exists():
             fail("web/%s 不存在" % name)
-
-    OUT.mkdir(parents=True, exist_ok=True)
-
-    copied = 0
-    for name in ("app.js", "style.css", "icon.ico", "icon.png", "dusk.svg"):
-        shutil.copy2(WEB / name, OUT / name)
-        copied += 1
-
-    shutil.copy2(DEMO / "demo.js", OUT / "demo.js")
-    shutil.copy2(DEMO / "demo.css", OUT / "demo.css")
-    copied += 2
-
-    assets = DEMO / "assets"
-    if assets.is_dir():
-        shutil.copytree(assets, OUT / "assets", dirs_exist_ok=True)
-        copied += len(list((OUT / "assets").iterdir()))
 
     html = (WEB / "index.html").read_text("utf-8")
 
@@ -98,18 +81,14 @@ def main():
         fail("index.html 里找不到顶栏")
     html = html.replace(header_tag, BANNER.lstrip() + "  " + header_tag, 1)
 
+    for name in SHARED:
+        shutil.copy2(WEB / name, OUT / name)
     (OUT / "index.html").write_text(html, encoding="utf-8", newline="\n")
 
     # 跳过 Jekyll 处理，静态文件原样发布
     (OUT / ".nojekyll").write_text("", encoding="utf-8")
 
-    size = sum(p.stat().st_size for p in OUT.rglob("*") if p.is_file())
-    print("已生成 docs/：%d 个文件，%.1f KB" % (
-        sum(1 for p in OUT.rglob("*") if p.is_file()), size / 1024))
-    print()
-    print("下一步：GitHub 仓库 Settings -> Pages -> Source 选 Deploy from a branch")
-    print("      分支 main，目录 /docs，保存后一两分钟即可访问：")
-    print("      https://m-1229.github.io/ai-film-editing/")
+    print("已同步 web/ 界面到 docs/，保留演示专用资源和开发文档。")
 
 
 if __name__ == "__main__":

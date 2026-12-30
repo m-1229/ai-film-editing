@@ -16,7 +16,7 @@ I 精调包不沾    export_kit 的 clip_*.mp4 仍是源分辨率（用户要拿
 J 前端静态      index.html / app.js 里该有的控件与字段都在
 K 竖屏折行      18/24 字的字幕在 1080 宽下自己折行（libass 不给中文折行），不切字
 
-跑法： D:/Python311/python.exe test_talking_head_step3.py
+跑法： python -m tests.test_talking_head_step3
 """
 
 import os
@@ -30,7 +30,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from backend import audio_fx, exporter, renderer, subtitle as submod  # noqa: E402
